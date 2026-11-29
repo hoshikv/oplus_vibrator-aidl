@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use crate::gen::android::hardware::vibrator::IVibrator::IVibrator;
 use crate::gen::android::hardware::vibrator::IVibratorCallback::IVibratorCallback;
 use crate::gen::android::hardware::vibrator::PrimitivePwle::PrimitivePwle;
 use crate::gen::android::hardware::vibrator::VendorEffect::VendorEffect;
+use crate::gen_oplus::vendor::aac::hardware::richtap::vibrator::IRichtapCallback::IRichtapCallback;
 use crate::motor::Motor;
 use crate::synth;
 use crate::{alogd, aloge};
@@ -32,9 +34,53 @@ const CAP_GET_Q_FACTOR: i32 = 1 << 8;
 const MAX_DURATION_MS: u16 = 0xFFFF;
 const DEFAULT_RING_PATTERN: &[u16] = &[60, 50, 60, 50, 60, 220];
 const DEFAULT_RING_AMP: f32 = 0.85;
+/// Idle grace period after the last RTP effect before sending `EV_FF(rtp_ff_id, 0)` so
+/// `aw86927_rtp_work_routine` releases `pm_stay_awake("2-005a")` without ever racing active haptics.
+const RTP_IDLE_RELAX_MS: u64 = 450;
+
+pub(crate) enum CallbackTarget {
+    Aidl(Strong<dyn IVibratorCallback>),
+    Richtap(Strong<dyn IRichtapCallback>),
+}
+
+pub(crate) struct PendingCb {
+    pub deadline: Instant,
+    pub gen: u64,
+    pub stop_constant: bool,
+    pub target: Option<CallbackTarget>,
+}
+
+pub(crate) enum MotorCmd {
+    Stop {
+        expected_gen: Option<u64>,
+    },
+    SetGain {
+        amp: f32,
+        expected_gen: u64,
+    },
+    PlayConstant {
+        len_ms: u16,
+        amp: f32,
+        expected_gen: u64,
+    },
+    PlayRam {
+        ram_id: i16,
+        amp: f32,
+        expected_gen: u64,
+    },
+    PlayPcm {
+        pcm: Arc<Vec<i8>>,
+        amp: f32,
+        expected_gen: u64,
+    },
+    Calibrate {
+        reply: mpsc::SyncSender<(i32, i32, f32)>,
+    },
+}
 
 pub struct Inner {
-    pub(crate) motor: Option<Motor>,
+    pub(crate) motor_tx: mpsc::Sender<MotorCmd>,
+    pub(crate) cb_tx: mpsc::Sender<PendingCb>,
     pub(crate) effects: EffectLibrary,
     /// Standard Android amplitude (0.0..=1.0) used for IVibrator::on() / FF_CONSTANT
     pub(crate) amplitude: f32,
@@ -45,40 +91,83 @@ pub struct Inner {
     /// 0 = Crisp (def_style / 10000.0), 1 = Gentle (soft_style / 10001.0)
     pub(crate) touch_style: i32,
     pub(crate) f0_hz: f32,
+    pub(crate) calib_results: (i32, i32),
     pub(crate) ext_gen: u64,
     pub(crate) ext_active: bool,
     pub(crate) ext_saved_amp: Option<f32>,
-    /// Tracks when a short one-shot RTP effect started so premature IVibrator::off() doesn't kill it mid-FIFO.
+    /// Protects short one-shot SRAM/RTP effects from premature `IVibrator::off()`.
     pub(crate) short_rtp_until: Option<Instant>,
 }
 
 impl Inner {
     pub(crate) fn stop_effect(&mut self) {
-        if let Some(m) = self.motor.as_mut() {
-            m.stop();
-        }
+        let _ = self.motor_tx.send(MotorCmd::Stop { expected_gen: None });
     }
 
-    pub(crate) fn play_constant(&mut self, len_ms: u16, amp: f32) -> bool {
+    pub(crate) fn stop_if_gen(&self, expected_gen: u64) {
+        let _ = self.motor_tx.send(MotorCmd::Stop {
+            expected_gen: Some(expected_gen),
+        });
+    }
+
+    pub(crate) fn schedule_cb(
+        &self,
+        after: Duration,
+        gen: u64,
+        stop_constant: bool,
+        target: Option<CallbackTarget>,
+    ) {
+        if !stop_constant && target.is_none() {
+            return;
+        }
+        let _ = self.cb_tx.send(PendingCb {
+            deadline: Instant::now() + after,
+            gen,
+            stop_constant,
+            target,
+        });
+    }
+
+    pub(crate) fn play_constant(&mut self, len_ms: u16, amp: f32, expected_gen: u64) -> bool {
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 || len_ms == 0 {
             self.stop_effect();
             return false;
         }
-        match self.motor.as_mut() {
-            Some(m) => m.play_constant(len_ms, a).is_ok(),
-            None => false,
-        }
+        self.motor_tx
+            .send(MotorCmd::PlayConstant {
+                len_ms,
+                amp: a,
+                expected_gen,
+            })
+            .is_ok()
     }
 
-    pub(crate) fn update_live_gain(&mut self) {
+    pub(crate) fn play_ram(&self, ram_id: i16, amp: f32, expected_gen: u64) {
+        let _ = self.motor_tx.send(MotorCmd::PlayRam {
+            ram_id,
+            amp,
+            expected_gen,
+        });
+    }
+
+    pub(crate) fn play_pcm(&self, pcm: Arc<Vec<i8>>, amp: f32, expected_gen: u64) {
+        let _ = self.motor_tx.send(MotorCmd::PlayPcm {
+            pcm,
+            amp,
+            expected_gen,
+        });
+    }
+
+    pub(crate) fn update_live_gain(&mut self, expected_gen: u64) {
         if self.amplitude <= 0.001 {
             self.stop_effect();
             return;
         }
-        if let Some(m) = self.motor.as_mut() {
-            let _ = m.set_hw_gain(self.amplitude);
-        }
+        let _ = self.motor_tx.send(MotorCmd::SetGain {
+            amp: self.amplitude,
+            expected_gen,
+        });
     }
 }
 
@@ -89,7 +178,7 @@ pub struct VibratorService {
 
 impl VibratorService {
     pub fn new() -> Self {
-        let motor = match Motor::open() {
+        let mut motor = match Motor::open() {
             Ok(m) => Some(m),
             Err(e) => {
                 aloge!("motor open failed: {:?}", e);
@@ -97,22 +186,174 @@ impl VibratorService {
             }
         };
         let f0_hz = motor.as_ref().map(|m| m.f0_hz()).unwrap_or(170.0);
+        let calib_results = motor
+            .as_ref()
+            .map(|m| (m.f0_raw(), m.lra_resistance()))
+            .unwrap_or((1700, 0));
         let effects = EffectLibrary::load();
+        let gen = Arc::new(AtomicU64::new(0));
+        let gen_worker = Arc::clone(&gen);
+        let gen_cb = Arc::clone(&gen);
+        let (motor_tx, motor_rx) = mpsc::channel::<MotorCmd>();
+        let motor_tx_cb = motor_tx.clone();
+        let (cb_tx, cb_rx) = mpsc::channel::<PendingCb>();
+
+        // Pre-warmed persistent motor I/O worker: executes all aw86927 evdev/sysfs/I2C writes
+        // off the Binder caller thread (<5us Binder latency, zero pthread_create jitter, 1:1 waveforms),
+        // and relaxes the RTP `2-005a` wakelock after `RTP_IDLE_RELAX_MS` of inactivity.
+        let _ = thread::Builder::new()
+            .name("vib-motor-io".into())
+            .spawn(move || loop {
+                let cmd = if motor.as_ref().is_some_and(|m| m.needs_rtp_idle_stop()) {
+                    match motor_rx.recv_timeout(Duration::from_millis(RTP_IDLE_RELAX_MS)) {
+                        Ok(c) => c,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(m) = motor.as_mut() {
+                                m.idle_relax_rtp();
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match motor_rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
+
+                match cmd {
+                    MotorCmd::Stop { expected_gen } => {
+                        if expected_gen.is_none_or(|g| gen_worker.load(Ordering::SeqCst) == g) {
+                            if let Some(m) = motor.as_mut() {
+                                m.stop();
+                            }
+                        }
+                    }
+                    MotorCmd::SetGain { amp, expected_gen } => {
+                        if gen_worker.load(Ordering::SeqCst) == expected_gen {
+                            if let Some(m) = motor.as_mut() {
+                                let _ = m.set_hw_gain(amp);
+                            }
+                        }
+                    }
+                    MotorCmd::PlayConstant {
+                        len_ms,
+                        amp,
+                        expected_gen,
+                    } => {
+                        if gen_worker.load(Ordering::SeqCst) == expected_gen {
+                            if let Some(m) = motor.as_mut() {
+                                let _ = m.play_constant(len_ms, amp);
+                            }
+                        }
+                    }
+                    MotorCmd::PlayRam {
+                        ram_id,
+                        amp,
+                        expected_gen,
+                    } => {
+                        if gen_worker.load(Ordering::SeqCst) == expected_gen {
+                            if let Some(m) = motor.as_mut() {
+                                let _ = m.play_ram(ram_id, amp);
+                            }
+                        }
+                    }
+                    MotorCmd::PlayPcm {
+                        pcm,
+                        amp,
+                        expected_gen,
+                    } => {
+                        if gen_worker.load(Ordering::SeqCst) == expected_gen {
+                            if let Some(m) = motor.as_mut() {
+                                let _ = m.play_pcm_cancellable(
+                                    &pcm,
+                                    amp,
+                                    &gen_worker,
+                                    expected_gen,
+                                );
+                            }
+                        }
+                    }
+                    MotorCmd::Calibrate { reply } => {
+                        let res = if let Some(m) = motor.as_mut() {
+                            m.calibrate();
+                            (m.f0_raw(), m.lra_resistance(), m.f0_hz())
+                        } else {
+                            (1700, 0, 170.0)
+                        };
+                        let _ = reply.send(res);
+                    }
+                }
+            });
+
+        // Pre-warmed persistent callback/completion timer worker: eliminates per-keystroke
+        // `thread::spawn` churn and wakes immediately when superseded by a newer vibration.
+        let _ = thread::Builder::new()
+            .name("vib-cb-timer".into())
+            .spawn(move || {
+                let mut current: Option<PendingCb> = None;
+                loop {
+                    let mut item = match current.take() {
+                        Some(it) => it,
+                        None => match cb_rx.recv() {
+                            Ok(it) => it,
+                            Err(_) => break,
+                        },
+                    };
+                    while let Ok(newer) = cb_rx.try_recv() {
+                        item = newer;
+                    }
+                    if gen_cb.load(Ordering::SeqCst) != item.gen {
+                        continue;
+                    }
+                    let rem = item.deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        if item.stop_constant {
+                            let _ = motor_tx_cb.send(MotorCmd::Stop {
+                                expected_gen: Some(item.gen),
+                            });
+                        }
+                        match item.target {
+                            Some(CallbackTarget::Aidl(cb)) => {
+                                let _ = cb.onComplete();
+                            }
+                            Some(CallbackTarget::Richtap(cb)) => {
+                                let _ = cb.onCallback(0);
+                            }
+                            None => {}
+                        }
+                        continue;
+                    }
+                    match cb_rx.recv_timeout(rem) {
+                        Ok(newer) => {
+                            current = Some(newer);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            current = Some(item);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
         VibratorService {
             inner: Arc::new(Mutex::new(Inner {
-                motor,
+                motor_tx,
+                cb_tx,
                 effects,
                 amplitude: 1.0,
                 effect_amplitude: None,
                 dynamic_scale: 1.0,
                 touch_style: 0,
                 f0_hz,
+                calib_results,
                 ext_gen: 0,
                 ext_active: false,
                 ext_saved_amp: None,
                 short_rtp_until: None,
             })),
-            gen: Arc::new(AtomicU64::new(0)),
+            gen,
         }
     }
 
@@ -128,7 +369,7 @@ impl VibratorService {
         }
     }
 
-    /// Streams `pcm` asynchronously on a cancellable worker thread and fires `cb` on completion.
+    /// Queues `pcm` immediately onto `vib-motor-io` and schedules `cb` on `vib-cb-timer`.
     pub fn spawn_pcm_play(
         inner: Arc<Mutex<Inner>>,
         gen_arc: Arc<AtomicU64>,
@@ -137,77 +378,21 @@ impl VibratorService {
         amp: f32,
         cb: Option<Strong<dyn IVibratorCallback>>,
     ) {
-        thread::spawn(move || {
-            let dur_ms = EffectLibrary::duration_ms(&pcm);
-            if let Ok(mut guard) = inner.lock() {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                if let Some(m) = guard.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp, &gen_arc, gen);
-                }
-            }
-            // Wait for hardware FIFO to finish playing
-            let mut left = dur_ms.max(10) as u64;
-            while left > 0 {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let step = left.min(15);
-                thread::sleep(Duration::from_millis(step));
-                left -= step;
-            }
-            if gen_arc.load(Ordering::SeqCst) == gen {
-                if let Ok(mut guard) = inner.lock() {
-                    if gen_arc.load(Ordering::SeqCst) == gen {
-                        guard.stop_effect();
-                    }
-                }
-            }
-            if let Some(c) = cb.as_ref() {
-                let _ = c.onComplete();
-            }
-        });
-    }
-
-    /// Schedules an idle stop after a short sync effect finishes (only if no newer effect
-    /// has superseded `gen`), guaranteeing aw86927 releases its `2-005a` kernel wakelock.
-    fn schedule_idle_stop(&self, gen: u64, after_ms: u64, cb: Option<Strong<dyn IVibratorCallback>>) {
-        let inner = Arc::clone(&self.inner);
-        let gen_arc = Arc::clone(&self.gen);
-        thread::spawn(move || {
-            let mut left = after_ms;
-            while left > 0 {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let step = left.min(15);
-                thread::sleep(Duration::from_millis(step));
-                left -= step;
-            }
+        let dur_ms = EffectLibrary::duration_ms(&pcm).max(10) as u64;
+        if let Ok(guard) = inner.lock() {
             if gen_arc.load(Ordering::SeqCst) != gen {
                 return;
             }
-            if let Ok(mut guard) = inner.lock() {
-                if gen_arc.load(Ordering::SeqCst) == gen {
-                    guard.short_rtp_until = None;
-                    guard.stop_effect();
-                }
+            guard.play_pcm(pcm, amp, gen);
+            if let Some(c) = cb {
+                guard.schedule_cb(
+                    Duration::from_millis(dur_ms + 15),
+                    gen,
+                    false,
+                    Some(CallbackTarget::Aidl(c)),
+                );
             }
-            if let Some(c) = cb.as_ref() {
-                let _ = c.onComplete();
-            }
-        });
-    }
-
-    fn r#off_deferred(&self, until: Instant) {
-        let gen = self.gen.load(Ordering::SeqCst);
-        let wait_ms = until
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(300) as u64
-            + 5;
-        self.schedule_idle_stop(gen, wait_ms, None);
+        }
     }
 
     fn schedule_finish(
@@ -218,33 +403,24 @@ impl VibratorService {
         wait_for_off: bool,
     ) {
         let cb = cb.cloned();
-        let inner = Arc::clone(&self.inner);
+        if !wait_for_off {
+            if let Ok(guard) = self.inner.lock() {
+                guard.schedule_cb(
+                    Duration::from_millis(delay_ms as u64),
+                    gen,
+                    true,
+                    cb.map(CallbackTarget::Aidl),
+                );
+            }
+            return;
+        }
+        let Some(c) = cb else { return };
         let gen_arc = Arc::clone(&self.gen);
         thread::spawn(move || {
-            if wait_for_off {
-                while gen_arc.load(Ordering::SeqCst) == gen {
-                    thread::sleep(Duration::from_millis(25));
-                }
-            } else {
-                let mut left = delay_ms as u64;
-                while left > 0 {
-                    if gen_arc.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    let step = left.min(20);
-                    thread::sleep(Duration::from_millis(step));
-                    left -= step;
-                }
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                if let Ok(mut guard) = inner.lock() {
-                    guard.stop_effect();
-                }
+            while gen_arc.load(Ordering::SeqCst) == gen {
+                thread::sleep(Duration::from_millis(25));
             }
-            if let Some(c) = cb.as_ref() {
-                let _ = c.onComplete();
-            }
+            let _ = c.onComplete();
         });
     }
 
@@ -289,7 +465,7 @@ impl VibratorService {
                         if !i.ext_active || i.ext_gen != gen {
                             return;
                         }
-                        i.play_constant(ms, amp);
+                        i.play_constant(ms, amp, gen);
                     }
                 }
                 let mut left = ms as u64;
@@ -302,9 +478,9 @@ impl VibratorService {
                     left -= step;
                 }
                 if is_pulse {
-                    if let Ok(mut i) = inner.lock() {
+                    if let Ok(i) = inner.lock() {
                         if i.ext_active && i.ext_gen == gen {
-                            i.stop_effect();
+                            i.stop_if_gen(gen);
                         }
                     }
                 }
@@ -325,26 +501,16 @@ impl IVibrator for VibratorService {
     }
 
     fn r#off(&self) -> BinderResult<()> {
-        let deferred_until = if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.inner.lock() {
             if let Some(until) = inner.short_rtp_until {
                 if Instant::now() < until {
-                    Some(until)
-                } else {
-                    inner.short_rtp_until = None;
-                    None
+                    // Let short one-shot SRAM/RTP finish naturally; `vib-motor-io` relaxes
+                    // the RTP `2-005a` wakelock automatically after `RTP_IDLE_RELAX_MS`.
+                    alogd!("IVibrator::off() deferred (short effect protected)");
+                    return Ok(());
                 }
-            } else {
-                None
+                inner.short_rtp_until = None;
             }
-        } else {
-            None
-        };
-        if let Some(until) = deferred_until {
-            // Let short one-shot RTP finish draining naturally, then ALWAYS send EV_FF stop
-            // once `until` elapses so aw86927 releases its 2-005a kernel wakelock.
-            alogd!("IVibrator::off() deferred (short RTP still draining)");
-            self.r#off_deferred(until);
-            return Ok(());
         }
         alogd!("IVibrator::off()");
         self.stop_and_advance();
@@ -375,13 +541,18 @@ impl IVibrator for VibratorService {
                 let dur = EffectLibrary::duration_ms(&pcm);
                 inner.short_rtp_until =
                     Some(Instant::now() + Duration::from_millis((dur as u64) + 50));
-                if let Some(m) = inner.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp, &self.gen, gen);
+                inner.play_pcm(pcm, amp, gen);
+                if let Some(cb) = callback.cloned() {
+                    inner.schedule_cb(
+                        Duration::from_millis((dur as u64) + 20),
+                        gen,
+                        false,
+                        Some(CallbackTarget::Aidl(cb)),
+                    );
                 }
                 (dur, amp)
             };
-            alogd!("IVibrator::on({}ms) -> sync crisp duk PCM amp={:.2} dur={}ms", timeout_ms, amp, dur_ms);
-            self.schedule_idle_stop(gen, (dur_ms as u64) + 55, callback.cloned());
+            alogd!("IVibrator::on({}ms) -> async-io crisp duk PCM amp={:.2} dur={}ms", timeout_ms, amp, dur_ms);
             return Ok(());
         }
 
@@ -393,7 +564,7 @@ impl IVibrator for VibratorService {
         if let Ok(mut inner) = self.inner.lock() {
             inner.short_rtp_until = None;
             let amp = inner.amplitude;
-            inner.play_constant(len, amp);
+            inner.play_constant(len, amp, gen);
         }
         if timeout_ms <= 0 && callback.is_some() {
             self.schedule_finish(gen, 0, callback, true);
@@ -422,7 +593,7 @@ impl IVibrator for VibratorService {
 
         let (pcm, amp, dur_ms, played_sync) = {
             let Ok(mut inner) = self.inner.lock() else {
-                return Ok(20);
+                return Ok(16);
             };
             let style = inner.touch_style;
             let raw_amp = match inner.effect_amplitude {
@@ -430,11 +601,11 @@ impl IVibrator for VibratorService {
                 None => (inner.amplitude * strength_scale).clamp(0.0, 1.0),
             };
             // Per-effect acoustic tuning for peridot's 0809 LRA (f0=169.3Hz):
-            // - 111 (Gboard key tap): play via aw86927 hardware SRAM click (effect_id=0, ~2ms latency,
-            //   zero 35ms RTP startup stall, zero dropped keystrokes on rapid two-thumb typing).
+            // - 111 (Gboard key tap): play via aw86927 hardware SRAM pop/tick (~2.7ms latency,
+            //   zero RTP startup stall, zero dropped keystrokes on rapid two-thumb typing).
             // - 105 (volume/brightness slider tick): consistent crisp tick across slider range.
             // - 4 / 315 (fingerprint unlock / lock "duk"): refined resonant 0.68 thud.
-            // - 2 (back gesture crisp click): snappy 0.78 click, distinct from fingerprint "duk".
+            // - 2 (back gesture crisp click): snappy 0.85 click, distinct from fingerprint "duk".
             // - 107 (slider top/bottom boundary stop): boosted 0.85..1.0 bump.
             let amp = if raw_amp <= 0.001 {
                 0.0
@@ -443,17 +614,25 @@ impl IVibrator for VibratorService {
                     105 => 0.72 + 0.16 * raw_amp,
                     4 | 315 => (raw_amp * 0.68).clamp(0.32, 0.72),
                     2 => (raw_amp * 0.85).clamp(0.45, 0.85),
-                    111 => (raw_amp * 1.15).clamp(0.50, 1.0),
+                    111 => (raw_amp * 1.35).clamp(0.60, 1.0),
                     107 => (raw_amp * 2.2).clamp(0.85, 1.0),
                     _ => raw_amp,
                 }
             };
             if oplus_id == 111 {
-                // Hardware RAM mode: 4 = crisp pop/ndtuk (def), 2 = lighter tick (soft)
-                let ram_id = if style == 1 { 2 } else { 4 };
-                inner.short_rtp_until = Some(Instant::now() + Duration::from_millis(35));
-                if let Some(m) = inner.motor.as_mut() {
-                    let _ = m.play_ram(ram_id, amp);
+                // Hardware RAM mode in peridot's aw8697_haptic.bin (24kHz SRAM):
+                // - eid=6 (12.5ms, 3-half-cycle [+1,-1,+brake] @ 250Hz, E_170Hz=1046): light, crisp single-impulse tap (Crisp)
+                // - eid=4 (11.5ms, E_170Hz=585): softer micro-tick (Gentle/Soft)
+                let ram_id = if style == 1 { 4 } else { 6 };
+                inner.short_rtp_until = Some(Instant::now() + Duration::from_millis(80));
+                inner.play_ram(ram_id, amp, gen);
+                if let Some(cb) = callback.cloned() {
+                    inner.schedule_cb(
+                        Duration::from_millis(14),
+                        gen,
+                        false,
+                        Some(CallbackTarget::Aidl(cb)),
+                    );
                 }
                 (Arc::new(Vec::new()), amp, 12, true)
             } else {
@@ -467,8 +646,14 @@ impl IVibrator for VibratorService {
                     // IVibrator::off() never aborts a short RTP effect before RTP_GO! fires.
                     inner.short_rtp_until =
                         Some(Instant::now() + Duration::from_millis((dur_ms as u64) + 75));
-                    if let Some(m) = inner.motor.as_mut() {
-                        let _ = m.play_pcm_cancellable(&pcm, amp, &self.gen, gen);
+                    inner.play_pcm(Arc::clone(&pcm), amp, gen);
+                    if let Some(cb) = callback.cloned() {
+                        inner.schedule_cb(
+                            Duration::from_millis((dur_ms as u64) + 20),
+                            gen,
+                            false,
+                            Some(CallbackTarget::Aidl(cb)),
+                        );
                     }
                     (pcm, amp, dur_ms, true)
                 } else {
@@ -487,14 +672,7 @@ impl IVibrator for VibratorService {
             dur_ms,
             played_sync
         );
-        if played_sync {
-            let stop_after = if oplus_id == 111 {
-                (dur_ms as u64) + 40
-            } else {
-                (dur_ms as u64) + 80
-            };
-            self.schedule_idle_stop(gen, stop_after, callback.cloned());
-        } else {
+        if !played_sync {
             Self::spawn_pcm_play(
                 Arc::clone(&self.inner),
                 Arc::clone(&self.gen),
@@ -504,8 +682,8 @@ impl IVibrator for VibratorService {
                 callback.cloned(),
             );
         }
-        // Tighter margin (+18ms) for Gboard rapid typing (111), +45ms for other effects.
-        let ret_margin = if oplus_id == 111 { 18 } else { 45 };
+        // Tight +4ms margin (16ms total) for Gboard rapid typing (111), +45ms for RTP effects.
+        let ret_margin = if oplus_id == 111 { 4 } else { 45 };
         Ok(dur_ms + ret_margin)
     }
 
@@ -547,10 +725,11 @@ impl IVibrator for VibratorService {
             return Ok(());
         }
         let amp = amplitude.clamp(0.0, 1.0);
+        let cur_gen = self.gen.load(Ordering::SeqCst);
         if let Ok(mut inner) = self.inner.lock() {
             inner.amplitude = amp;
             inner.effect_amplitude = None;
-            inner.update_live_gain();
+            inner.update_live_gain(cur_gen);
         }
         alogd!("IVibrator::setAmplitude({:.3}) -> const_amp={:.3}", amplitude, amp);
         Ok(())
@@ -620,17 +799,21 @@ impl IVibrator for VibratorService {
             amp
         );
         if dur_ms <= 60 {
-            // Short single/rapid compose (e.g. PlatLogo SPIN every ~58ms): write FIFO
-            // synchronously to avoid thread-spawn jitter and let the short cosine fade-out
-            // finish cleanly before any premature IVibrator::off() hard-cuts the LRA.
+            // Short single/rapid compose (e.g. PlatLogo SPIN every ~58ms): dispatch to
+            // persistent vib-motor-io channel (0 thread-spawn jitter, <5us Binder latency).
             if let Ok(mut inner) = self.inner.lock() {
                 inner.short_rtp_until =
                     Some(Instant::now() + Duration::from_millis((dur_ms as u64) + 22));
-                if let Some(m) = inner.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp, &self.gen, gen);
+                inner.play_pcm(pcm, amp, gen);
+                if let Some(cb) = callback.cloned() {
+                    inner.schedule_cb(
+                        Duration::from_millis((dur_ms as u64) + 18),
+                        gen,
+                        false,
+                        Some(CallbackTarget::Aidl(cb)),
+                    );
                 }
             }
-            self.schedule_idle_stop(gen, (dur_ms as u64) + 30, callback.cloned());
             return Ok(());
         }
         Self::spawn_pcm_play(

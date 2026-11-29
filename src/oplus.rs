@@ -3,7 +3,6 @@ use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use rsbinder::{BinderResult, ParcelFileDescriptor, Strong};
@@ -16,7 +15,7 @@ extern "C" {
 use crate::effects::EffectLibrary;
 use crate::gen_oplus::vendor::aac::hardware::richtap::vibrator::IRichtapCallback::IRichtapCallback;
 use crate::gen_oplus::vendor::oplus::hardware::oplusvibrator::IOplusVibrator::IOplusVibrator;
-use crate::service::Inner;
+use crate::service::{CallbackTarget, Inner, MotorCmd};
 use crate::synth;
 use crate::{alogd, alogi};
 
@@ -62,38 +61,31 @@ impl OplusVibrator {
         amp: f32,
         cb: Option<Strong<dyn IRichtapCallback>>,
     ) {
-        thread::spawn(move || {
-            let dur_ms = EffectLibrary::duration_ms(&pcm);
-            if let Ok(mut guard) = inner.lock() {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                if let Some(m) = guard.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp, &gen_arc, gen);
-                }
+        let dur_ms = EffectLibrary::duration_ms(&pcm).max(10) as u64;
+        if let Ok(guard) = inner.lock() {
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
             }
-            let mut left = dur_ms.max(10) as u64;
-            while left > 0 {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let step = left.min(15);
-                thread::sleep(Duration::from_millis(step));
-                left -= step;
+            guard.play_pcm(pcm, amp, gen);
+            if let Some(c) = cb {
+                guard.schedule_cb(
+                    Duration::from_millis(dur_ms),
+                    gen,
+                    false,
+                    Some(CallbackTarget::Richtap(c)),
+                );
             }
-            if let Some(c) = cb.as_ref() {
-                let _ = c.onCallback(0);
-            }
-        });
+        }
     }
 }
 
 impl IOplusVibrator for OplusVibrator {
     fn r#setVmax(&self, strength: i32) -> BinderResult<()> {
         let amp = Self::vmax_to_amplitude(strength);
+        let cur_gen = self.gen.load(Ordering::SeqCst);
         if let Ok(mut inner) = self.inner.lock() {
             inner.amplitude = amp;
-            inner.update_live_gain();
+            inner.update_live_gain(cur_gen);
         }
         alogi!("setVmax({}) -> amp={:.3}", strength, amp);
         Ok(())
@@ -114,9 +106,7 @@ impl IOplusVibrator for OplusVibrator {
                 let dur = EffectLibrary::duration_ms(&pcm);
                 inner.short_rtp_until =
                     Some(std::time::Instant::now() + Duration::from_millis((dur as u64) + 50));
-                if let Some(m) = inner.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp.max(0.38), &self.gen, gen);
-                }
+                inner.play_pcm(pcm, amp.max(0.38), gen);
             }
             alogi!("linearMotorVibratorOn({}ms, strength={}) -> crisp duk amp={:.3}", duration, strength, amp);
             return Ok(());
@@ -126,26 +116,9 @@ impl IOplusVibrator for OplusVibrator {
         if let Ok(mut inner) = self.inner.lock() {
             inner.short_rtp_until = None;
             inner.amplitude = amp;
-            inner.play_constant(len, amp);
+            inner.play_constant(len, amp, gen);
+            inner.schedule_cb(Duration::from_millis(len as u64), gen, true, None);
         }
-        let inner = Arc::clone(&self.inner);
-        let gen_arc = Arc::clone(&self.gen);
-        thread::spawn(move || {
-            let mut left = len as u64;
-            while left > 0 {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let step = left.min(20);
-                thread::sleep(Duration::from_millis(step));
-                left -= step;
-            }
-            if gen_arc.load(Ordering::SeqCst) == gen {
-                if let Ok(mut g) = inner.lock() {
-                    g.stop_effect();
-                }
-            }
-        });
         Ok(())
     }
 
@@ -213,9 +186,10 @@ impl IOplusVibrator for OplusVibrator {
         } else {
             Self::vmax_to_amplitude(amplitude)
         };
+        let cur_gen = self.gen.load(Ordering::SeqCst);
         if let Ok(mut inner) = self.inner.lock() {
             inner.amplitude = amp;
-            inner.update_live_gain();
+            inner.update_live_gain(cur_gen);
         }
         alogd!("oplus setAmplitude({}) -> {:.3}", amplitude, amp);
         if let Some(cb) = cb {
@@ -232,9 +206,10 @@ impl IOplusVibrator for OplusVibrator {
             } else {
                 (amplitude.min(255) as f32) / 255.0
             };
+            let cur_gen = self.gen.load(Ordering::SeqCst);
             if let Ok(mut inner) = self.inner.lock() {
                 inner.dynamic_scale = norm;
-                inner.update_live_gain();
+                inner.update_live_gain(cur_gen);
             }
         }
         if let Some(cb) = cb {
@@ -258,7 +233,7 @@ impl IOplusVibrator for OplusVibrator {
     fn r#on(&self, timeout_or_amp: i32, cb: Option<&Strong<dyn IRichtapCallback>>) -> BinderResult<()> {
         let gen = self.next_gen();
         if timeout_or_amp > 0 && timeout_or_amp <= 120 {
-            let dur = if let Ok(mut inner) = self.inner.lock() {
+            if let Ok(mut inner) = self.inner.lock() {
                 let style = inner.touch_style;
                 let amp = inner.amplitude.clamp(0.38, 1.0);
                 let f0 = inner.f0_hz;
@@ -269,27 +244,15 @@ impl IOplusVibrator for OplusVibrator {
                 let dur = EffectLibrary::duration_ms(&pcm);
                 inner.short_rtp_until =
                     Some(std::time::Instant::now() + Duration::from_millis((dur as u64) + 50));
-                if let Some(m) = inner.motor.as_mut() {
-                    let _ = m.play_pcm_cancellable(&pcm, amp, &self.gen, gen);
+                inner.play_pcm(pcm, amp, gen);
+                if let Some(c) = cb.cloned() {
+                    inner.schedule_cb(
+                        Duration::from_millis((dur as u64) + 20),
+                        gen,
+                        false,
+                        Some(CallbackTarget::Richtap(c)),
+                    );
                 }
-                dur
-            } else {
-                21
-            };
-            if let Some(c) = cb.cloned() {
-                let gen_arc = Arc::clone(&self.gen);
-                thread::spawn(move || {
-                    let mut left = (dur as u64) + 20;
-                    while left > 0 {
-                        if gen_arc.load(Ordering::SeqCst) != gen {
-                            return;
-                        }
-                        let step = left.min(15);
-                        thread::sleep(Duration::from_millis(step));
-                        left -= step;
-                    }
-                    let _ = c.onCallback(0);
-                });
             }
             return Ok(());
         }
@@ -297,30 +260,14 @@ impl IOplusVibrator for OplusVibrator {
         if let Ok(mut inner) = self.inner.lock() {
             inner.short_rtp_until = None;
             let amp = inner.amplitude;
-            inner.play_constant(len, amp);
+            inner.play_constant(len, amp, gen);
+            inner.schedule_cb(
+                Duration::from_millis(len as u64),
+                gen,
+                true,
+                cb.cloned().map(CallbackTarget::Richtap),
+            );
         }
-        let inner = Arc::clone(&self.inner);
-        let gen_arc = Arc::clone(&self.gen);
-        let cb_cloned = cb.cloned();
-        thread::spawn(move || {
-            let mut left = len as u64;
-            while left > 0 {
-                if gen_arc.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let step = left.min(20);
-                thread::sleep(Duration::from_millis(step));
-                left -= step;
-            }
-            if gen_arc.load(Ordering::SeqCst) == gen {
-                if let Ok(mut g) = inner.lock() {
-                    g.stop_effect();
-                }
-                if let Some(c) = cb_cloned.as_ref() {
-                    let _ = c.onCallback(0);
-                }
-            }
-        });
         Ok(())
     }
 
@@ -491,10 +438,16 @@ impl IOplusVibrator for OplusVibrator {
     }
 
     fn r#startCalibrate(&self) -> BinderResult<()> {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(m) = inner.motor.as_mut() {
-                m.calibrate();
-                inner.f0_hz = m.f0_hz();
+        let tx = self.inner.lock().ok().map(|i| i.motor_tx.clone());
+        if let Some(tx) = tx {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(MotorCmd::Calibrate { reply: reply_tx }).is_ok() {
+                if let Ok((f0_raw, r_lra, f0_hz)) = reply_rx.recv_timeout(Duration::from_secs(5)) {
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.calib_results = (f0_raw, r_lra);
+                        inner.f0_hz = f0_hz;
+                    }
+                }
             }
         }
         Ok(())
@@ -502,9 +455,7 @@ impl IOplusVibrator for OplusVibrator {
 
     fn r#getCalibrateResults(&self) -> BinderResult<Vec<i32>> {
         if let Ok(inner) = self.inner.lock() {
-            if let Some(m) = inner.motor.as_ref() {
-                return Ok(vec![m.f0_raw(), m.lra_resistance()]);
-            }
+            return Ok(vec![inner.calib_results.0, inner.calib_results.1]);
         }
         Ok(vec![1700, 0])
     }

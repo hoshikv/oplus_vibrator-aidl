@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const EVIOCGNAME_64: c_ulong = 0x8040_4506;
@@ -30,16 +31,32 @@ extern "C" {
 
 pub const SAMPLE_RATE: u32 = 24_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HwMode {
+    Idle,
+    /// Dedicated SRAM waveform `(ram_effect_id, magnitude)` already configured in `aw86927`.
+    Ram(i16, u16),
+    Constant,
+    Rtp,
+}
+
 pub struct Motor {
     sysfs_dir: PathBuf,
     evdev_fd: c_int,
     wave_fd: c_int,
     custom_wave_id: i16,
     period_size: usize,
-    active_ff_id: i16,
-    active_is_rtp: bool,
+    /// Persistent FF_PERIODIC slot for 1-shot SRAM taps (`play_ram`), never erased until Drop.
+    ram_ff_id: i16,
+    /// Persistent FF_PERIODIC slot for custom_wave RTP streaming (`play_pcm_cancellable`).
+    rtp_ff_id: i16,
+    /// Transient FF_CONSTANT slot (`play_constant`).
+    const_ff_id: i16,
+    hw_mode: HwMode,
     rtp_done_at: Option<Instant>,
-    hw_gain_is_max: bool,
+    /// True iff `aw86927_rtp_work_routine` holds `pm_stay_awake("2-005a")` (RTP mode only).
+    rtp_wakelock_held: bool,
+    last_hw_gain: Option<i32>,
     f0_hz: f32,
     f0_raw: i32,
     lra_resistance: i32,
@@ -61,6 +78,7 @@ impl Motor {
 
         let _ = fs::write(sysfs_dir.join("auto_boost"), "1");
         let _ = fs::write(sysfs_dir.join("ram_vbat_comp"), "0");
+        let _ = fs::write(sysfs_dir.join("bst_vol"), "106 95");
 
         let mut m = Motor {
             sysfs_dir,
@@ -68,10 +86,13 @@ impl Motor {
             wave_fd,
             custom_wave_id,
             period_size: period_size.max(512),
-            active_ff_id: -1,
-            active_is_rtp: false,
+            ram_ff_id: -1,
+            rtp_ff_id: -1,
+            const_ff_id: -1,
+            hw_mode: HwMode::Idle,
             rtp_done_at: None,
-            hw_gain_is_max: false,
+            rtp_wakelock_held: false,
+            last_hw_gain: None,
             f0_hz,
             f0_raw,
             lra_resistance,
@@ -100,6 +121,10 @@ impl Motor {
         self.lra_resistance
     }
 
+    pub fn needs_rtp_idle_stop(&self) -> bool {
+        self.rtp_wakelock_held
+    }
+
     pub fn calibrate(&mut self) {
         let _ = fs::write(self.sysfs_dir.join("cali"), "1");
         if let Some(v) = read_sysfs_i32(&self.sysfs_dir, "f0_value") {
@@ -114,15 +139,17 @@ impl Motor {
     }
 
     /// Maps normalized amplitude 0.0..=1.0 using exact stock OPlus FF_GAIN formula (0x1333..=0x7FFF).
+    /// Deduplicates identical gain values to avoid queueing `aw86927_haptics_set_gain_work_routine`
+    /// (which blocks ~10.1ms reading thermal_zone_get_temp).
     pub fn set_hw_gain(&mut self, amp: f32) -> io::Result<()> {
         let a = amp.clamp(0.0, 1.0);
         let gain = (0x1333u32 + (a * 0x6cccu32 as f32) as u32).min(0x7fff) as i32;
-        if gain == 0x7fff && self.hw_gain_is_max {
+        if self.last_hw_gain == Some(gain) {
             return Ok(());
         }
         let res = self.write_ev_ff(FF_GAIN, gain);
         if res.is_ok() {
-            self.hw_gain_is_max = gain == 0x7fff;
+            self.last_hw_gain = Some(gain);
         }
         res
     }
@@ -136,47 +163,72 @@ impl Motor {
         write_all_retry(self.evdev_fd, &ev)
     }
 
-    fn erase_ff_inner(&mut self, force_stop: bool) {
-        if self.active_ff_id >= 0 {
-            // Skip redundant EV_FF stop event ONLY when chaining into a new effect after a short
-            // RTP already drained. When stopping to idle (force_stop=true), ALWAYS send EV_FF 0 so
-            // aw86927 releases its pm_stay_awake("2-005a") kernel wakelock cleanly.
-            let already_drained = !force_stop
-                && self.active_is_rtp
-                && self
-                    .rtp_done_at
-                    .map(|t| Instant::now() >= t)
-                    .unwrap_or(false);
-            if !already_drained {
-                let _ = self.write_ev_ff(self.active_ff_id as u16, 0);
+    fn remove_ff_slot(&self, id: i16) {
+        if id < 0 {
+            return;
+        }
+        loop {
+            let rc = unsafe { ioctl(self.evdev_fd, EVIOCRMFF, id as c_long) };
+            if rc != -1 {
+                break;
             }
-            loop {
-                let rc = unsafe { ioctl(self.evdev_fd, EVIOCRMFF, self.active_ff_id as c_long) };
-                if rc != -1 {
-                    break;
-                }
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(EINTR) {
-                    break;
-                }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(EINTR) {
+                break;
             }
-            self.active_ff_id = -1;
-            self.active_is_rtp = false;
-            self.rtp_done_at = None;
         }
     }
 
-    fn erase_ff(&mut self) {
-        self.erase_ff_inner(false);
+    fn stop_constant_if_active(&mut self) {
+        if self.const_ff_id >= 0 {
+            if self.hw_mode == HwMode::Constant {
+                let _ = self.write_ev_ff(self.const_ff_id as u16, 0);
+                self.hw_mode = HwMode::Idle;
+            }
+            self.remove_ff_slot(self.const_ff_id);
+            self.const_ff_id = -1;
+        }
+    }
+
+    /// Sends EV_FF(rtp_ff_id, 0) while `aw86927->activate_mode` is still 2 (RTP) so
+    /// `aw86927_rtp_work_routine(state=0)` runs `pm_relax("2-005a")`.
+    fn relax_rtp(&mut self, switching_mode: bool) {
+        if self.rtp_ff_id >= 0 && (self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp) {
+            let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
+            self.rtp_wakelock_held = false;
+            self.rtp_done_at = None;
+            if self.hw_mode == HwMode::Rtp {
+                self.hw_mode = HwMode::Idle;
+            }
+            if switching_mode {
+                // Allow `[aw86927_vibrato]` (nice -20) to grab `&aw86927->lock` with `state == 0`
+                // and call `pm_relax()` before EVIOCSFF switches `activate_mode` / sets `state = 1`.
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+    }
+
+    pub fn idle_relax_rtp(&mut self) {
+        if self.rtp_wakelock_held {
+            self.relax_rtp(false);
+        }
     }
 
     pub fn stop(&mut self) {
-        self.erase_ff_inner(true);
+        // 1-shot SRAM (`HwMode::Ram`) finishes in ~12ms in AW86927 silicon and never holds
+        // `pm_stay_awake`, so leave `ram_ff_id` & `HwMode::Ram` warm for 0-overhead typing!
+        self.stop_constant_if_active();
+        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
+            self.relax_rtp(false);
+        }
     }
 
     /// Plays continuous RAM-loop buzz using FF_CONSTANT for `duration_ms` at `amp` (0.0..=1.0).
     pub fn play_constant(&mut self, duration_ms: u16, amp: f32) -> io::Result<()> {
-        self.erase_ff();
+        self.stop_constant_if_active();
+        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
+            self.relax_rtp(true);
+        }
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 || duration_ms == 0 {
             return Ok(());
@@ -192,35 +244,53 @@ impl Motor {
         let level = (0x3fffu32 + (a * 0x4000 as f32) as u32).min(0x7fff) as i16;
         effect[16..18].copy_from_slice(&level.to_le_bytes());
 
-        self.upload_and_start(&mut effect, false)
+        let id = self.upload_effect(&mut effect)?;
+        self.const_ff_id = id;
+        self.hw_mode = HwMode::Constant;
+        if let Err(e) = self.write_ev_ff(id as u16, 1) {
+            self.stop_constant_if_active();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// Plays a preloaded aw86927 hardware SRAM waveform (`ram_effect_id` 0..5, e.g. 0=click, 2=tick, 4=pop)
-    /// via AW86927_ACTIVATE_RAM_MODE (~2ms latency, zero RTP startup stall, zero drops on rapid typing).
+    /// Plays a preloaded aw86927 hardware SRAM waveform (`ram_effect_id` 0..5, e.g. 2=tick, 4=pop)
+    /// via AW86927_ACTIVATE_RAM_MODE.
+    /// Reuses a persistent uploaded FF_PERIODIC slot without FF_GAIN or EVIOCRMFF so consecutive
+    /// Gboard taps execute as a single 24-byte `EV_FF(id, 1)` write (<3us, ~2.7ms LRA response).
     pub fn play_ram(&mut self, ram_effect_id: i16, amp: f32) -> io::Result<()> {
-        self.erase_ff();
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 {
             return Ok(());
         }
+        self.stop_constant_if_active();
+        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
+            self.relax_rtp(true);
+        }
+
+        // aw86927_haptic_effect_strength maps magnitude 0x0000..0x7FFF -> level 0x1E..0x80
+        // directly inside `aw86927_haptic_play_effect_seq` (no FF_GAIN write needed).
+        let mag = (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as u16;
+
+        if self.ram_ff_id >= 0 && self.hw_mode == HwMode::Ram(ram_effect_id, mag) {
+            return self.write_ev_ff(self.ram_ff_id as u16, 1);
+        }
+
         let mut custom_data = [0i16; 3];
         custom_data[0] = ram_effect_id;
 
         let mut effect = [0u8; 48];
         effect[0..2].copy_from_slice(&FF_PERIODIC.to_le_bytes());
-        effect[2..4].copy_from_slice(&(-1i16).to_le_bytes());
+        effect[2..4].copy_from_slice(&self.ram_ff_id.to_le_bytes());
         effect[16..18].copy_from_slice(&FF_CUSTOM.to_le_bytes());
-        // aw86927_haptic_effect_strength maps gain/magnitude 0x0000..0x7FFF -> level 0x1E..0x80
-        let mag = (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as u16;
         effect[20..22].copy_from_slice(&mag.to_le_bytes());
         effect[36..40].copy_from_slice(&3u32.to_le_bytes());
         effect[40..48].copy_from_slice(&(custom_data.as_ptr() as u64).to_le_bytes());
 
-        let _ = self.set_hw_gain(a);
-        self.upload_and_start(&mut effect, false)?;
-        self.rtp_done_at = Some(Instant::now() + Duration::from_millis(25));
-        self.active_is_rtp = true;
-        Ok(())
+        let id = self.upload_effect(&mut effect)?;
+        self.ram_ff_id = id;
+        self.hw_mode = HwMode::Ram(ram_effect_id, mag);
+        self.write_ev_ff(id as u16, 1)
     }
 
     /// Streams 24 kHz signed 8-bit PCM via aw86927 custom_wave RTP FIFO.
@@ -233,15 +303,26 @@ impl Motor {
         gen_arc: &Arc<AtomicU64>,
         expected_gen: u64,
     ) -> io::Result<()> {
-        self.erase_ff();
+        self.stop_constant_if_active();
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 || pcm.is_empty() {
             return Ok(());
         }
         if self.wave_fd < 0 || self.custom_wave_id < 0 {
-            // Fallback to constant if custom_wave unavailable
             let dur = ((pcm.len() * 1000) / SAMPLE_RATE as usize).clamp(15, 5000) as u16;
             return self.play_constant(dur, a);
+        }
+
+        // Only send EV_FF(rtp_ff_id, 0) if a previous RTP stream is still actively draining;
+        // if it already drained, updating `rtp_ff_id` in-place calls `rb_init()` without a 15ms stop stall.
+        if self.rtp_ff_id >= 0
+            && self.hw_mode == HwMode::Rtp
+            && self
+                .rtp_done_at
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false)
+        {
+            let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
         }
 
         // Keep hardware DAC at full headroom (0x7FFF -> level 0x80) and apply slider scaling
@@ -253,7 +334,7 @@ impl Motor {
 
         let mut effect = [0u8; 48];
         effect[0..2].copy_from_slice(&FF_PERIODIC.to_le_bytes());
-        effect[2..4].copy_from_slice(&(-1i16).to_le_bytes());
+        effect[2..4].copy_from_slice(&self.rtp_ff_id.to_le_bytes());
         // u.periodic.waveform at offset 16
         effect[16..18].copy_from_slice(&FF_CUSTOM.to_le_bytes());
         // u.periodic.magnitude at offset 20
@@ -263,14 +344,21 @@ impl Motor {
         // u.periodic.custom_data ptr at offset 40 (u64)
         effect[40..48].copy_from_slice(&(custom_data.as_ptr() as u64).to_le_bytes());
 
-        self.upload_and_start(&mut effect, true)?;
+        let id = self.upload_effect(&mut effect)?;
+        self.rtp_ff_id = id;
+        self.hw_mode = HwMode::Rtp;
+        self.rtp_wakelock_held = true;
+        if let Err(e) = self.write_ev_ff(id as u16, 1) {
+            self.relax_rtp(false);
+            return Err(e);
+        }
 
         let period = self.period_size;
         let mut chunk = Vec::with_capacity(period);
         let mut offset = 0usize;
         while offset < pcm.len() {
             if gen_arc.load(Ordering::SeqCst) != expected_gen {
-                self.erase_ff();
+                self.relax_rtp(false);
                 return Ok(());
             }
             let end = (offset + period).min(pcm.len());
@@ -280,7 +368,7 @@ impl Motor {
                 chunk.push(scaled as u8);
             }
             if write_all_retry(self.wave_fd, &chunk).is_err() {
-                self.erase_ff();
+                self.relax_rtp(false);
                 return Err(io::Error::last_os_error());
             }
             offset = end;
@@ -298,18 +386,12 @@ impl Motor {
         Ok(())
     }
 
-    fn upload_and_start(&mut self, effect: &mut [u8; 48], is_rtp: bool) -> io::Result<()> {
+    fn upload_effect(&mut self, effect: &mut [u8; 48]) -> io::Result<i16> {
         loop {
             let rc = unsafe { ioctl(self.evdev_fd, EVIOCSFF, effect.as_mut_ptr()) };
             if rc != -1 {
                 let id = i16::from_le_bytes([effect[2], effect[3]]);
-                self.active_ff_id = id;
-                self.active_is_rtp = is_rtp;
-                if let Err(e) = self.write_ev_ff(id as u16, 1) {
-                    self.erase_ff();
-                    return Err(e);
-                }
-                return Ok(());
+                return Ok(id);
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(EINTR) {
@@ -322,7 +404,15 @@ impl Motor {
 
 impl Drop for Motor {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_constant_if_active();
+        self.relax_rtp(false);
+        if self.rtp_ff_id >= 0 {
+            self.remove_ff_slot(self.rtp_ff_id);
+        }
+        if self.ram_ff_id >= 0 {
+            let _ = self.write_ev_ff(self.ram_ff_id as u16, 0);
+            self.remove_ff_slot(self.ram_ff_id);
+        }
         if self.wave_fd >= 0 {
             unsafe { close(self.wave_fd) };
         }
