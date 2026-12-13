@@ -11,5 +11,8 @@ rsbinder-aidl = "0.10"
 miette = "7"
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = true
+codegen-units = 1
 panic = "abort"
+strip = true
