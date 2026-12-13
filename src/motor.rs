@@ -21,12 +21,13 @@ const O_RDWR: c_int = 2;
 const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 
-/// Qualcomm `qcom-hv-haptics` `FF_PERIODIC` + `FF_CUSTOM` lengths (in `i16` elements;
-/// Linux `ff-core` multiplies by `sizeof(s16)` before `haptics_upload_effect`):
-/// - `3` (`6` bytes, `[i16; 3]`): predefined DT pattern effect (`effect_0..effect_5`)
-/// - `12` (`24` bytes, `QcomCustomFifo`): custom FIFO PCM stream (8/16/24/48 kHz signed 8-bit)
-const QCOM_CUSTOM_DATA_LEN_EFFECT: u32 = 3;
-const QCOM_CUSTOM_DATA_LEN_FIFO: u32 = 12;
+/// Qualcomm `qcom-hv-haptics` `FF_PERIODIC` + `FF_CUSTOM` `custom_len` values
+/// verified directly from `qcom-hv-haptics.ko` `haptics_upload_effect` (`0x38ec..0x38fc`):
+/// - `6` (`0x06`): predefined DT pattern effect (`effect_0..effect_5`)
+/// - `24` (`0x18`): custom FIFO PCM stream (8/16/24/48 kHz signed 8-bit)
+/// Buffers are padded to `custom_len * sizeof(s16)` bytes so Linux `ff-core` access checks pass.
+const QCOM_CUSTOM_DATA_LEN_EFFECT: u32 = 6;
+const QCOM_CUSTOM_DATA_LEN_FIFO: u32 = 24;
 
 #[repr(C)]
 struct QcomCustomFifo {
@@ -264,7 +265,7 @@ impl Motor {
             return self.write_ev_ff(self.ram_ff_id as u16, 1);
         }
 
-        let mut custom_data = [0i16; 3];
+        let mut custom_data = [0i16; 6];
         custom_data[0] = effect_id;
 
         let mut effect = [0u8; 48];
@@ -311,12 +312,20 @@ impl Motor {
             scaled.push(v as u8);
         }
 
-        let fifo = QcomCustomFifo {
-            effect_id: 0,
-            length: scaled.len() as u32,
-            sample_rate: SAMPLE_RATE,
-            _pad: 0,
-            data: scaled.as_ptr(),
+        #[repr(C, align(8))]
+        struct PaddedFifo {
+            fifo: QcomCustomFifo,
+            _tail_pad: [u8; 24],
+        }
+        let fifo_buf = PaddedFifo {
+            fifo: QcomCustomFifo {
+                effect_id: 0,
+                length: scaled.len() as u32,
+                sample_rate: SAMPLE_RATE,
+                _pad: 0,
+                data: scaled.as_ptr(),
+            },
+            _tail_pad: [0u8; 24],
         };
 
         let mut effect = [0u8; 48];
@@ -326,10 +335,10 @@ impl Motor {
         effect[16..18].copy_from_slice(&FF_CUSTOM.to_le_bytes());
         // u.periodic.magnitude at offset 20
         effect[20..22].copy_from_slice(&0x7fffu16.to_le_bytes());
-        // u.periodic.custom_len at offset 36 (24 bytes = sizeof(QcomCustomFifo))
+        // u.periodic.custom_len at offset 36 (0x18 = 24, verified in qcom-hv-haptics.ko)
         effect[36..40].copy_from_slice(&QCOM_CUSTOM_DATA_LEN_FIFO.to_le_bytes());
         // u.periodic.custom_data ptr at offset 40 (u64)
-        effect[40..48].copy_from_slice(&(&fifo as *const QcomCustomFifo as u64).to_le_bytes());
+        effect[40..48].copy_from_slice(&(&fifo_buf as *const PaddedFifo as u64).to_le_bytes());
 
         let id = match self.upload_effect_retry(&mut effect, Some((gen_arc, expected_gen))) {
             Ok(Some(id)) => id,
