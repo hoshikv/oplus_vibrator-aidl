@@ -106,7 +106,7 @@ impl IOplusVibrator for OplusVibrator {
                 let dur = EffectLibrary::duration_ms(&pcm);
                 inner.short_rtp_until =
                     Some(std::time::Instant::now() + Duration::from_millis((dur as u64) + 50));
-                inner.play_pcm(pcm, amp.max(0.38), gen);
+                inner.play_pcm(pcm, amp.max(0.08), gen);
             }
             alogi!("linearMotorVibratorOn({}ms, strength={}) -> crisp duk amp={:.3}", duration, strength, amp);
             return Ok(());
@@ -237,7 +237,7 @@ impl IOplusVibrator for OplusVibrator {
         if timeout_or_amp > 0 && timeout_or_amp <= 120 {
             if let Ok(mut inner) = self.inner.lock() {
                 let style = inner.touch_style;
-                let amp = inner.amplitude.clamp(0.38, 1.0);
+                let amp = inner.amplitude.clamp(0.08, 1.0);
                 let f0 = inner.f0_hz;
                 let pcm = inner
                     .effects

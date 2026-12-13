@@ -531,7 +531,7 @@ impl IVibrator for VibratorService {
                     return Ok(());
                 };
                 let style = inner.touch_style;
-                let amp = (inner.amplitude * 0.68).clamp(0.32, 0.72);
+                let amp = (inner.amplitude * 0.75).clamp(0.08, 0.80);
                 let f0 = inner.f0_hz;
                 // effect_4 (21ms @ 166.3Hz, peak=127) is a solid, crisp resonant "duk" on peridot's 169.3Hz LRA
                 let pcm = inner
@@ -611,12 +611,12 @@ impl IVibrator for VibratorService {
                 0.0
             } else {
                 match oplus_id {
-                    105 => 0.72 + 0.16 * raw_amp,
-                    4 | 315 => (raw_amp * 0.68).clamp(0.32, 0.72),
-                    2 => (raw_amp * 0.85).clamp(0.45, 0.85),
-                    111 => (raw_amp * 1.35).clamp(0.60, 1.0),
-                    107 => (raw_amp * 2.2).clamp(0.85, 1.0),
-                    _ => raw_amp,
+                    105 => (0.15 + 0.75 * raw_amp).clamp(0.15, 0.90),
+                    4 | 315 => (raw_amp * 0.75).clamp(0.08, 0.80),
+                    2 => (raw_amp * 0.88).clamp(0.08, 0.90),
+                    111 => (raw_amp * 1.15).clamp(0.10, 1.0),
+                    107 => (raw_amp * 1.40).clamp(0.15, 1.0),
+                    _ => raw_amp.clamp(0.08, 1.0),
                 }
             };
             // Marble (PM8350B qcom-hv-haptics): all DT effect_0..5 are long buzzy "zzz" ramps,
