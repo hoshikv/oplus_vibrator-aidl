@@ -172,6 +172,7 @@ impl IOplusVibrator for OplusVibrator {
         alogd!("oplus stop");
         self.next_gen();
         if let Ok(mut inner) = self.inner.lock() {
+            inner.dynamic_scale = 1.0;
             inner.stop_effect();
         }
         if let Some(cb) = cb {
@@ -222,6 +223,7 @@ impl IOplusVibrator for OplusVibrator {
         alogd!("oplus off");
         self.next_gen();
         if let Ok(mut inner) = self.inner.lock() {
+            inner.dynamic_scale = 1.0;
             inner.stop_effect();
         }
         if let Some(cb) = cb {
@@ -320,7 +322,9 @@ impl IOplusVibrator for OplusVibrator {
             };
             (inner.amplitude, inner.dynamic_scale, inner.f0_hz)
         };
-        let total_amp = (user_amp * dyn_scale).clamp(0.0, 1.0);
+        let eff_user = if user_amp > 0.001 { user_amp } else { 1.0 };
+        let eff_dyn = if dyn_scale > 0.001 { dyn_scale } else { 1.0 };
+        let total_amp = (eff_user * eff_dyn).clamp(0.0, 1.0);
         alogd!(
             "oplus performEnvelope(len={}, fast={}) amp={:.3}",
             env_info.len(),
@@ -360,7 +364,9 @@ impl IOplusVibrator for OplusVibrator {
             };
             (inner.amplitude, inner.dynamic_scale)
         };
-        let total_amp = (user_amp * dyn_scale).clamp(0.0, 1.0);
+        let eff_user = if user_amp > 0.001 { user_amp } else { 1.0 };
+        let eff_dyn = if dyn_scale > 0.001 { dyn_scale } else { 1.0 };
+        let total_amp = (eff_user * eff_dyn).clamp(0.0, 1.0);
         alogd!(
             "oplus performRtp(bytes={}, amp={:.3})",
             bytes.len(),
@@ -392,11 +398,13 @@ impl IOplusVibrator for OplusVibrator {
         cb: Option<&Strong<dyn IRichtapCallback>>,
     ) -> BinderResult<()> {
         let gen = self.next_gen();
-        let (user_amp, dyn_scale, f0_hz) = {
-            let Ok(inner) = self.inner.lock() else {
+        let (user_amp, f0_hz) = {
+            let Ok(mut inner) = self.inner.lock() else {
                 return Ok(());
             };
-            (inner.amplitude, inner.dynamic_scale, inner.f0_hz)
+            // Starting a new HE pattern resets any prior dynamic fade/stop scale.
+            inner.dynamic_scale = 1.0;
+            (inner.amplitude, inner.f0_hz)
         };
         let he_amp = if amplitude > 0 {
             if amplitude <= 100 {
@@ -407,7 +415,8 @@ impl IOplusVibrator for OplusVibrator {
         } else {
             1.0
         };
-        let total_amp = (user_amp * dyn_scale * he_amp).clamp(0.0, 1.0);
+        let eff_user = if user_amp > 0.001 { user_amp } else { 1.0 };
+        let total_amp = (eff_user * he_amp).clamp(0.0, 1.0);
         let pcm = Arc::new(synth::synthesize_he(pattern, looper, interval, 1.0, freq, f0_hz));
         alogd!(
             "oplus performHe(looper={} interval={} amp={} freq={} pat_len={}) -> total_amp={:.3} dur={}ms",
