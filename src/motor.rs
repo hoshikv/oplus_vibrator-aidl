@@ -19,6 +19,7 @@ const FF_CUSTOM: u16 = 0x5d;
 
 const O_RDWR: c_int = 2;
 const EINTR: i32 = 4;
+const EBUSY: i32 = 16;
 
 /// Qualcomm `qcom-hv-haptics` `FF_PERIODIC` + `FF_CUSTOM` lengths (in `i16` elements;
 /// Linux `ff-core` multiplies by `sizeof(s16)` before `haptics_upload_effect`):
@@ -327,12 +328,12 @@ impl Motor {
         // u.periodic.custom_data ptr at offset 40 (u64)
         effect[40..48].copy_from_slice(&(&fifo as *const QcomCustomFifo as u64).to_le_bytes());
 
-        let id = match self.upload_effect(&mut effect) {
-            Ok(id) => id,
-            Err(_) => {
-                // Fallback to FF_CONSTANT if FIFO upload fails for any reason
-                let dur = ((pcm.len() * 1000) / SAMPLE_RATE as usize).clamp(15, 5000) as u16;
-                return self.play_constant(dur, a);
+        let id = match self.upload_effect_retry(&mut effect, Some((gen_arc, expected_gen))) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(()), // Superseded by a newer vibration generation
+            Err(e) => {
+                crate::aloge!("FIFO upload failed (no constant fallback): {}", e);
+                return Err(e);
             }
         };
 
@@ -349,16 +350,44 @@ impl Motor {
     }
 
     fn upload_effect(&mut self, effect: &mut [u8; 48]) -> io::Result<i16> {
+        match self.upload_effect_retry(effect, None)? {
+            Some(id) => Ok(id),
+            None => Err(io::Error::from_raw_os_error(EBUSY)),
+        }
+    }
+
+    /// Uploads an FF effect via `EVIOCSFF`, retrying briefly on `EBUSY` because
+    /// `qcom-hv-haptics` rejects uploads while a previous FIFO transfer is still
+    /// draining (`fifo_empty_irq_en == 1` / `play_active == 1`).
+    fn upload_effect_retry(
+        &mut self,
+        effect: &mut [u8; 48],
+        cancel_gen: Option<(&Arc<AtomicU64>, u64)>,
+    ) -> io::Result<Option<i16>> {
+        let mut busy_retries = 0u32;
         loop {
+            if let Some((gen_arc, expected)) = cancel_gen {
+                if gen_arc.load(Ordering::SeqCst) != expected {
+                    return Ok(None);
+                }
+            }
             let rc = unsafe { ioctl(self.evdev_fd, EVIOCSFF, effect.as_mut_ptr()) };
             if rc != -1 {
                 let id = i16::from_le_bytes([effect[2], effect[3]]);
-                return Ok(id);
+                return Ok(Some(id));
             }
             let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(EINTR) {
-                crate::aloge!("EVIOCSFF failed: {}", err);
-                return Err(err);
+            match err.raw_os_error() {
+                Some(EINTR) => continue,
+                Some(EBUSY) if busy_retries < 25 => {
+                    busy_retries += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                _ => {
+                    crate::aloge!("EVIOCSFF failed (retries={}): {}", busy_retries, err);
+                    return Err(err);
+                }
             }
         }
     }
