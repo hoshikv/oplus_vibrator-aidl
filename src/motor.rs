@@ -4,7 +4,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 const EVIOCGNAME_64: c_ulong = 0x8040_4506;
@@ -21,10 +20,25 @@ const FF_CUSTOM: u16 = 0x5d;
 const O_RDWR: c_int = 2;
 const EINTR: i32 = 4;
 
+/// Qualcomm `qcom-hv-haptics` `FF_PERIODIC` + `FF_CUSTOM` lengths (in `i16` elements;
+/// Linux `ff-core` multiplies by `sizeof(s16)` before `haptics_upload_effect`):
+/// - `3` (`6` bytes, `[i16; 3]`): predefined DT pattern effect (`effect_0..effect_5`)
+/// - `12` (`24` bytes, `QcomCustomFifo`): custom FIFO PCM stream (8/16/24/48 kHz signed 8-bit)
+const QCOM_CUSTOM_DATA_LEN_EFFECT: u32 = 3;
+const QCOM_CUSTOM_DATA_LEN_FIFO: u32 = 12;
+
+#[repr(C)]
+struct QcomCustomFifo {
+    effect_id: u32,
+    length: u32,
+    sample_rate: u32,
+    _pad: u32,
+    data: *const u8,
+}
+
 extern "C" {
     fn open(path: *const c_char, oflag: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
@@ -34,7 +48,7 @@ pub const SAMPLE_RATE: u32 = 24_000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HwMode {
     Idle,
-    /// Dedicated SRAM waveform `(ram_effect_id, magnitude)` already configured in `aw86927`.
+    /// Predefined DT pattern effect (`effect_id` 0..=5, `magnitude`) uploaded in `qcom-hv-haptics`.
     Ram(i16, u16),
     Constant,
     Rtp,
@@ -43,19 +57,14 @@ enum HwMode {
 pub struct Motor {
     sysfs_dir: PathBuf,
     evdev_fd: c_int,
-    wave_fd: c_int,
-    custom_wave_id: i16,
-    period_size: usize,
-    /// Persistent FF_PERIODIC slot for 1-shot SRAM taps (`play_ram`), never erased until Drop.
+    /// Persistent FF_PERIODIC slot for 1-shot DT pattern taps (`play_ram`).
     ram_ff_id: i16,
-    /// Persistent FF_PERIODIC slot for custom_wave RTP streaming (`play_pcm_cancellable`).
+    /// Persistent FF_PERIODIC slot for 24 kHz custom FIFO PCM (`play_pcm_cancellable`).
     rtp_ff_id: i16,
     /// Transient FF_CONSTANT slot (`play_constant`).
     const_ff_id: i16,
     hw_mode: HwMode,
     rtp_done_at: Option<Instant>,
-    /// True iff `aw86927_rtp_work_routine` holds `pm_stay_awake("2-005a")` (RTP mode only).
-    rtp_wakelock_held: bool,
     last_hw_gain: Option<i32>,
     f0_hz: f32,
     f0_raw: i32,
@@ -64,34 +73,28 @@ pub struct Motor {
 
 impl Motor {
     pub fn open() -> io::Result<Motor> {
-        let sysfs_dir = find_awinic_sysfs()?;
-        let evdev_fd = find_awinic_evdev()?;
+        let sysfs_dir = PathBuf::from("/sys/class/qcom-haptics");
+        let evdev_fd = find_qcom_haptics_evdev()?;
 
-        let (wave_fd, custom_wave_id, period_size) = open_custom_wave(&sysfs_dir);
-        let f0_raw = read_sysfs_i32(&sysfs_dir, "f0_value").unwrap_or(1700);
+        // /sys/class/qcom-haptics/lra_frequency_hz reports e.g. "1768 Hz" (f0 * 10) or "176 Hz"
+        let f0_raw = read_sysfs_i32(&sysfs_dir, "lra_frequency_hz").unwrap_or(1760);
         let f0_hz = if f0_raw > 500 {
             f0_raw as f32 / 10.0
+        } else if f0_raw > 50 {
+            f0_raw as f32
         } else {
-            170.0
+            176.0
         };
-        let lra_resistance = read_sysfs_i32(&sysfs_dir, "lra_resistance").unwrap_or(0);
-
-        let _ = fs::write(sysfs_dir.join("auto_boost"), "1");
-        let _ = fs::write(sysfs_dir.join("ram_vbat_comp"), "0");
-        let _ = fs::write(sysfs_dir.join("bst_vol"), "106 95");
+        let lra_resistance = read_sysfs_i32(&sysfs_dir, "lra_impedance").unwrap_or(0);
 
         let mut m = Motor {
             sysfs_dir,
             evdev_fd,
-            wave_fd,
-            custom_wave_id,
-            period_size: period_size.max(512),
             ram_ff_id: -1,
             rtp_ff_id: -1,
             const_ff_id: -1,
             hw_mode: HwMode::Idle,
             rtp_done_at: None,
-            rtp_wakelock_held: false,
             last_hw_gain: None,
             f0_hz,
             f0_raw,
@@ -99,12 +102,10 @@ impl Motor {
         };
         let _ = m.set_hw_gain(1.0);
         crate::alogi!(
-            "motor opened: evdev_fd={} wave_fd={} custom_wave_id={} period={} f0={:.1}Hz",
+            "qcom-hv-haptics motor opened (marble): evdev_fd={} f0={:.1}Hz (raw={})",
             m.evdev_fd,
-            m.wave_fd,
-            m.custom_wave_id,
-            m.period_size,
-            m.f0_hz
+            m.f0_hz,
+            m.f0_raw
         );
         Ok(m)
     }
@@ -122,25 +123,26 @@ impl Motor {
     }
 
     pub fn needs_rtp_idle_stop(&self) -> bool {
-        self.rtp_wakelock_held
+        false
     }
 
     pub fn calibrate(&mut self) {
-        let _ = fs::write(self.sysfs_dir.join("cali"), "1");
-        if let Some(v) = read_sysfs_i32(&self.sysfs_dir, "f0_value") {
+        let _ = fs::write(self.sysfs_dir.join("lra_calibration"), "1");
+        if let Some(v) = read_sysfs_i32(&self.sysfs_dir, "lra_frequency_hz") {
             if v > 500 {
                 self.f0_raw = v;
                 self.f0_hz = v as f32 / 10.0;
+            } else if v > 50 {
+                self.f0_raw = v * 10;
+                self.f0_hz = v as f32;
             }
         }
-        if let Some(r) = read_sysfs_i32(&self.sysfs_dir, "lra_resistance") {
+        if let Some(r) = read_sysfs_i32(&self.sysfs_dir, "lra_impedance") {
             self.lra_resistance = r;
         }
     }
 
-    /// Maps normalized amplitude 0.0..=1.0 using exact stock OPlus FF_GAIN formula (0x1333..=0x7FFF).
-    /// Deduplicates identical gain values to avoid queueing `aw86927_haptics_set_gain_work_routine`
-    /// (which blocks ~10.1ms reading thermal_zone_get_temp).
+    /// Maps normalized amplitude 0.0..=1.0 to Qualcomm FF_GAIN (0x1333..=0x7FFF).
     pub fn set_hw_gain(&mut self, amp: f32) -> io::Result<()> {
         let a = amp.clamp(0.0, 1.0);
         let gain = (0x1333u32 + (a * 0x6cccu32 as f32) as u32).min(0x7fff) as i32;
@@ -190,45 +192,33 @@ impl Motor {
         }
     }
 
-    /// Sends EV_FF(rtp_ff_id, 0) while `aw86927->activate_mode` is still 2 (RTP) so
-    /// `aw86927_rtp_work_routine(state=0)` runs `pm_relax("2-005a")`.
-    fn relax_rtp(&mut self, switching_mode: bool) {
-        if self.rtp_ff_id >= 0 && (self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp) {
-            let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
-            self.rtp_wakelock_held = false;
+    fn stop_rtp_if_active(&mut self) {
+        if self.rtp_ff_id >= 0 && self.hw_mode == HwMode::Rtp {
+            if self
+                .rtp_done_at
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false)
+            {
+                let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
+            }
             self.rtp_done_at = None;
-            if self.hw_mode == HwMode::Rtp {
-                self.hw_mode = HwMode::Idle;
-            }
-            if switching_mode {
-                // Allow `[aw86927_vibrato]` (nice -20) to grab `&aw86927->lock` with `state == 0`
-                // and call `pm_relax()` before EVIOCSFF switches `activate_mode` / sets `state = 1`.
-                thread::sleep(Duration::from_millis(3));
-            }
+            self.hw_mode = HwMode::Idle;
         }
     }
 
     pub fn idle_relax_rtp(&mut self) {
-        if self.rtp_wakelock_held {
-            self.relax_rtp(false);
-        }
+        // qcom-hv-haptics releases its PMIC/FIFO state automatically on completion.
     }
 
     pub fn stop(&mut self) {
-        // 1-shot SRAM (`HwMode::Ram`) finishes in ~12ms in AW86927 silicon and never holds
-        // `pm_stay_awake`, so leave `ram_ff_id` & `HwMode::Ram` warm for 0-overhead typing!
         self.stop_constant_if_active();
-        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
-            self.relax_rtp(false);
-        }
+        self.stop_rtp_if_active();
     }
 
-    /// Plays continuous RAM-loop buzz using FF_CONSTANT for `duration_ms` at `amp` (0.0..=1.0).
+    /// Plays continuous vibration using FF_CONSTANT for `duration_ms` at `amp` (0.0..=1.0).
     pub fn play_constant(&mut self, duration_ms: u16, amp: f32) -> io::Result<()> {
         self.stop_constant_if_active();
-        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
-            self.relax_rtp(true);
-        }
+        self.stop_rtp_if_active();
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 || duration_ms == 0 {
             return Ok(());
@@ -241,7 +231,7 @@ impl Motor {
         // replay.length at offset 10
         effect[10..12].copy_from_slice(&duration_ms.to_le_bytes());
         // u.constant.level at offset 16
-        let level = (0x3fffu32 + (a * 0x4000 as f32) as u32).min(0x7fff) as i16;
+        let level = (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as i16;
         effect[16..18].copy_from_slice(&level.to_le_bytes());
 
         let id = self.upload_effect(&mut effect)?;
@@ -254,48 +244,44 @@ impl Motor {
         Ok(())
     }
 
-    /// Plays a preloaded aw86927 hardware SRAM waveform (`ram_effect_id` 0..5, e.g. 2=tick, 4=pop)
-    /// via AW86927_ACTIVATE_RAM_MODE.
-    /// Reuses a persistent uploaded FF_PERIODIC slot without FF_GAIN or EVIOCRMFF so consecutive
-    /// Gboard taps execute as a single 24-byte `EV_FF(id, 1)` write (<3us, ~2.7ms LRA response).
+    /// Plays a predefined PM8350B `qcom-hv-haptics` DT pattern effect (`effect_0..effect_5`).
+    /// Reuses a persistent FF_PERIODIC slot so consecutive Gboard/UI taps execute as a single
+    /// 24-byte `EV_FF(id, 1)` write.
     pub fn play_ram(&mut self, ram_effect_id: i16, amp: f32) -> io::Result<()> {
         let a = amp.clamp(0.0, 1.0);
         if a <= 0.001 {
             return Ok(());
         }
         self.stop_constant_if_active();
-        if self.rtp_wakelock_held || self.hw_mode == HwMode::Rtp {
-            self.relax_rtp(true);
-        }
+        self.stop_rtp_if_active();
 
-        // aw86927_haptic_effect_strength maps magnitude 0x0000..0x7FFF -> level 0x1E..0x80
-        // directly inside `aw86927_haptic_play_effect_seq` (no FF_GAIN write needed).
+        let effect_id = ram_effect_id.clamp(0, 5);
         let mag = (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as u16;
+        let _ = self.set_hw_gain(a);
 
-        if self.ram_ff_id >= 0 && self.hw_mode == HwMode::Ram(ram_effect_id, mag) {
+        if self.ram_ff_id >= 0 && self.hw_mode == HwMode::Ram(effect_id, mag) {
             return self.write_ev_ff(self.ram_ff_id as u16, 1);
         }
 
         let mut custom_data = [0i16; 3];
-        custom_data[0] = ram_effect_id;
+        custom_data[0] = effect_id;
 
         let mut effect = [0u8; 48];
         effect[0..2].copy_from_slice(&FF_PERIODIC.to_le_bytes());
         effect[2..4].copy_from_slice(&self.ram_ff_id.to_le_bytes());
         effect[16..18].copy_from_slice(&FF_CUSTOM.to_le_bytes());
         effect[20..22].copy_from_slice(&mag.to_le_bytes());
-        effect[36..40].copy_from_slice(&3u32.to_le_bytes());
+        effect[36..40].copy_from_slice(&QCOM_CUSTOM_DATA_LEN_EFFECT.to_le_bytes());
         effect[40..48].copy_from_slice(&(custom_data.as_ptr() as u64).to_le_bytes());
 
         let id = self.upload_effect(&mut effect)?;
         self.ram_ff_id = id;
-        self.hw_mode = HwMode::Ram(ram_effect_id, mag);
+        self.hw_mode = HwMode::Ram(effect_id, mag);
         self.write_ev_ff(id as u16, 1)
     }
 
-    /// Streams 24 kHz signed 8-bit PCM via aw86927 custom_wave RTP FIFO.
-    /// `amp` (0.0..=1.0) scales the PCM amplitude cleanly with full hardware headroom.
-    /// Checks `gen_arc == expected_gen` between chunks so stop/new-effect cancels immediately.
+    /// Plays 24 kHz signed 8-bit PCM via PM8350B `qcom-hv-haptics` custom FIFO (`custom_len = 24`).
+    /// `amp` (0.0..=1.0) scales the PCM samples cleanly with full hardware headroom.
     pub fn play_pcm_cancellable(
         &mut self,
         pcm: &[i8],
@@ -308,29 +294,26 @@ impl Motor {
         if a <= 0.001 || pcm.is_empty() {
             return Ok(());
         }
-        if self.wave_fd < 0 || self.custom_wave_id < 0 {
-            let dur = ((pcm.len() * 1000) / SAMPLE_RATE as usize).clamp(15, 5000) as u16;
-            return self.play_constant(dur, a);
+        if gen_arc.load(Ordering::SeqCst) != expected_gen {
+            return Ok(());
         }
 
-        // Only send EV_FF(rtp_ff_id, 0) if a previous RTP stream is still actively draining;
-        // if it already drained, updating `rtp_ff_id` in-place calls `rb_init()` without a 15ms stop stall.
-        if self.rtp_ff_id >= 0
-            && self.hw_mode == HwMode::Rtp
-            && self
-                .rtp_done_at
-                .map(|t| Instant::now() < t)
-                .unwrap_or(false)
-        {
-            let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
-        }
-
-        // Keep hardware DAC at full headroom (0x7FFF -> level 0x80) and apply slider scaling
-        // cleanly once on PCM samples so max intensity hits full punch without double-attenuation.
+        self.stop_rtp_if_active();
         let _ = self.set_hw_gain(1.0);
 
-        let mut custom_data = [0i16; 3];
-        custom_data[0] = self.custom_wave_id;
+        let mut scaled = Vec::with_capacity(pcm.len());
+        for &s in pcm {
+            let v = ((s as f32) * a).round().clamp(-128.0, 127.0) as i8;
+            scaled.push(v as u8);
+        }
+
+        let fifo = QcomCustomFifo {
+            effect_id: 0,
+            length: scaled.len() as u32,
+            sample_rate: SAMPLE_RATE,
+            _pad: 0,
+            data: scaled.as_ptr(),
+        };
 
         let mut effect = [0u8; 48];
         effect[0..2].copy_from_slice(&FF_PERIODIC.to_le_bytes());
@@ -339,50 +322,29 @@ impl Motor {
         effect[16..18].copy_from_slice(&FF_CUSTOM.to_le_bytes());
         // u.periodic.magnitude at offset 20
         effect[20..22].copy_from_slice(&0x7fffu16.to_le_bytes());
-        // u.periodic.custom_len at offset 36 (u32)
-        effect[36..40].copy_from_slice(&3u32.to_le_bytes());
+        // u.periodic.custom_len at offset 36 (24 bytes = sizeof(QcomCustomFifo))
+        effect[36..40].copy_from_slice(&QCOM_CUSTOM_DATA_LEN_FIFO.to_le_bytes());
         // u.periodic.custom_data ptr at offset 40 (u64)
-        effect[40..48].copy_from_slice(&(custom_data.as_ptr() as u64).to_le_bytes());
+        effect[40..48].copy_from_slice(&(&fifo as *const QcomCustomFifo as u64).to_le_bytes());
 
-        let id = self.upload_effect(&mut effect)?;
+        let id = match self.upload_effect(&mut effect) {
+            Ok(id) => id,
+            Err(_) => {
+                // Fallback to FF_CONSTANT if FIFO upload fails for any reason
+                let dur = ((pcm.len() * 1000) / SAMPLE_RATE as usize).clamp(15, 5000) as u16;
+                return self.play_constant(dur, a);
+            }
+        };
+
         self.rtp_ff_id = id;
         self.hw_mode = HwMode::Rtp;
-        self.rtp_wakelock_held = true;
         if let Err(e) = self.write_ev_ff(id as u16, 1) {
-            self.relax_rtp(false);
+            self.hw_mode = HwMode::Idle;
             return Err(e);
-        }
-
-        let period = self.period_size;
-        let mut chunk = Vec::with_capacity(period);
-        let mut offset = 0usize;
-        while offset < pcm.len() {
-            if gen_arc.load(Ordering::SeqCst) != expected_gen {
-                self.relax_rtp(false);
-                return Ok(());
-            }
-            let end = (offset + period).min(pcm.len());
-            chunk.clear();
-            for &s in &pcm[offset..end] {
-                let scaled = ((s as f32) * a).round().clamp(-128.0, 127.0) as i8;
-                chunk.push(scaled as u8);
-            }
-            if write_all_retry(self.wave_fd, &chunk).is_err() {
-                self.relax_rtp(false);
-                return Err(io::Error::last_os_error());
-            }
-            offset = end;
-        }
-
-        // aw86927_custom_wave_store calls rb_end() only when count % period_size != 0 || count < period_size.
-        // If total PCM length was an exact multiple of period_size, send 1 zero byte to signal EOS.
-        if pcm.len() % period == 0 {
-            let _ = write_all_retry(self.wave_fd, &[0u8]);
         }
 
         let dur_ms = ((pcm.len() as u64 * 1000) / SAMPLE_RATE as u64).max(5);
         self.rtp_done_at = Some(Instant::now() + Duration::from_millis(dur_ms + 20));
-
         Ok(())
     }
 
@@ -405,16 +367,13 @@ impl Motor {
 impl Drop for Motor {
     fn drop(&mut self) {
         self.stop_constant_if_active();
-        self.relax_rtp(false);
+        self.stop_rtp_if_active();
         if self.rtp_ff_id >= 0 {
             self.remove_ff_slot(self.rtp_ff_id);
         }
         if self.ram_ff_id >= 0 {
             let _ = self.write_ev_ff(self.ram_ff_id as u16, 0);
             self.remove_ff_slot(self.ram_ff_id);
-        }
-        if self.wave_fd >= 0 {
-            unsafe { close(self.wave_fd) };
         }
         if self.evdev_fd >= 0 {
             unsafe { close(self.evdev_fd) };
@@ -445,27 +404,7 @@ fn read_sysfs_i32(dir: &PathBuf, node: &str) -> Option<i32> {
         .and_then(|s| s.parse::<i32>().ok())
 }
 
-fn find_awinic_sysfs() -> io::Result<PathBuf> {
-    let direct = PathBuf::from("/sys/bus/i2c/drivers/awinic_haptic/2-005a");
-    if direct.exists() {
-        return Ok(direct);
-    }
-    for entry in fs::read_dir("/sys/bus/i2c/devices")? {
-        let Ok(e) = entry else { continue };
-        let p = e.path();
-        if let Ok(s) = fs::read_to_string(p.join("name")) {
-            if s.trim() == "awinic_haptic" {
-                return Ok(p);
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "awinic_haptic sysfs dir not found",
-    ))
-}
-
-fn find_awinic_evdev() -> io::Result<c_int> {
+fn find_qcom_haptics_evdev() -> io::Result<c_int> {
     let mut entries: Vec<_> = fs::read_dir("/dev/input")?
         .flatten()
         .map(|e| e.path())
@@ -495,7 +434,7 @@ fn find_awinic_evdev() -> io::Result<c_int> {
         unsafe { ioctl(fd, EVIOCGBIT_FF, caps.as_mut_ptr()) };
         let has_ff = (caps[0x0a] & 0x06) != 0;
 
-        if dev_str.contains("awinic_haptic") || dev_str.contains("haptic") {
+        if dev_str.contains("qcom-hv-haptics") || dev_str.contains("haptic") {
             if let Some(old) = fallback_ff {
                 unsafe { close(old) };
             }
@@ -508,47 +447,10 @@ fn find_awinic_evdev() -> io::Result<c_int> {
         }
     }
 
-    fallback_ff.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no FF input device found"))
-}
-
-fn open_custom_wave(sysfs_dir: &PathBuf) -> (c_int, i16, usize) {
-    let path = sysfs_dir.join("custom_wave");
-    let Some(path_str) = path.to_str() else {
-        return (-1, -1, 512);
-    };
-    let Ok(cpath) = CString::new(path_str) else {
-        return (-1, -1, 512);
-    };
-    let fd = unsafe { open(cpath.as_ptr(), O_RDWR) };
-    if fd < 0 {
-        crate::aloge!("open {} failed: {}", path_str, io::Error::last_os_error());
-        return (-1, -1, 512);
-    }
-    let mut buf = [0u8; 256];
-    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len() - 1) };
-    if n <= 0 {
-        unsafe { close(fd) };
-        return (-1, -1, 512);
-    }
-    let text = String::from_utf8_lossy(&buf[..n as usize]);
-    let mut wave_id = -1i16;
-    let mut period_size = 512usize;
-    for part in text.split(|c: char| c == ';' || c.is_whitespace()) {
-        if let Some(v) = part.strip_prefix("custom_wave_id=") {
-            if let Ok(id) = v.parse::<i16>() {
-                wave_id = id;
-            }
-        } else if let Some(v) = part.strip_prefix("period_size=") {
-            if let Ok(ps) = v.parse::<usize>() {
-                if ps > 0 {
-                    period_size = ps;
-                }
-            }
-        }
-    }
-    if wave_id < 0 {
-        unsafe { close(fd) };
-        return (-1, -1, 512);
-    }
-    (fd, wave_id, period_size)
+    fallback_ff.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no qcom-hv-haptics FF input device found",
+        )
+    })
 }
