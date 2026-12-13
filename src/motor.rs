@@ -302,9 +302,12 @@ impl Motor {
         self.stop_rtp_if_active();
         let _ = self.set_hw_gain(1.0);
 
+        // Marble DT caps custom_effect vmax_mv at 1450mV, so lift mid-range amplitudes
+        // gently (a^0.65) so crisp 10-20ms "tuk/duk" waveforms keep clear tactile punch.
+        let gain_scale = a.powf(0.65).clamp(0.0, 1.0);
         let mut scaled = Vec::with_capacity(pcm.len());
         for &s in pcm {
-            let v = ((s as f32) * a).round().clamp(-128.0, 127.0) as i8;
+            let v = ((s as f32) * gain_scale).round().clamp(-128.0, 127.0) as i8;
             scaled.push(v as u8);
         }
 

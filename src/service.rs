@@ -619,47 +619,30 @@ impl IVibrator for VibratorService {
                     _ => raw_amp,
                 }
             };
-            if oplus_id == 111 {
-                // Hardware RAM mode in peridot's aw8697_haptic.bin (24kHz SRAM):
-                // - eid=6 (12.5ms, 3-half-cycle [+1,-1,+brake] @ 250Hz, E_170Hz=1046): light, crisp single-impulse tap (Crisp)
-                // - eid=4 (11.5ms, E_170Hz=585): softer micro-tick (Gentle/Soft)
-                let ram_id = if style == 1 { 4 } else { 6 };
-                inner.short_rtp_until = Some(Instant::now() + Duration::from_millis(80));
-                inner.play_ram(ram_id, amp, gen);
+            // Marble (PM8350B qcom-hv-haptics): all DT effect_0..5 are long buzzy "zzz" ramps,
+            // so play ALL effects (including 111 Gboard key tap -> 0809 effect_1 10.4ms "tuk")
+            // via 24 kHz FIFO PCM for crisp "tuk/duk" tactile feedback.
+            let f0 = inner.f0_hz;
+            let pcm = inner.effects.get_pcm(oplus_id, style).unwrap_or_else(|| {
+                Arc::new(synth::synthesize_he(&[], 1, 0, 1.0, 0, f0))
+            });
+            let dur_ms = EffectLibrary::duration_ms(&pcm);
+            if dur_ms <= 250 {
+                inner.short_rtp_until =
+                    Some(Instant::now() + Duration::from_millis((dur_ms as u64) + 50));
+                inner.play_pcm(Arc::clone(&pcm), amp, gen);
                 if let Some(cb) = callback.cloned() {
                     inner.schedule_cb(
-                        Duration::from_millis(14),
+                        Duration::from_millis((dur_ms as u64) + 20),
                         gen,
                         false,
                         Some(CallbackTarget::Aidl(cb)),
                     );
                 }
-                (Arc::new(Vec::new()), amp, 12, true)
+                (pcm, amp, dur_ms, true)
             } else {
-                let f0 = inner.f0_hz;
-                let pcm = inner.effects.get_pcm(oplus_id, style).unwrap_or_else(|| {
-                    Arc::new(synth::synthesize_he(&[], 1, 0, 1.0, 0, f0))
-                });
-                let dur_ms = EffectLibrary::duration_ms(&pcm);
-                if dur_ms <= 250 {
-                    // aw86927 RTP startup takes ~35ms; protect FIFO with dur_ms + 75ms so
-                    // IVibrator::off() never aborts a short RTP effect before RTP_GO! fires.
-                    inner.short_rtp_until =
-                        Some(Instant::now() + Duration::from_millis((dur_ms as u64) + 75));
-                    inner.play_pcm(Arc::clone(&pcm), amp, gen);
-                    if let Some(cb) = callback.cloned() {
-                        inner.schedule_cb(
-                            Duration::from_millis((dur_ms as u64) + 20),
-                            gen,
-                            false,
-                            Some(CallbackTarget::Aidl(cb)),
-                        );
-                    }
-                    (pcm, amp, dur_ms, true)
-                } else {
-                    inner.short_rtp_until = None;
-                    (pcm, amp, dur_ms, false)
-                }
+                inner.short_rtp_until = None;
+                (pcm, amp, dur_ms, false)
             }
         };
 
