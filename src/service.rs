@@ -611,11 +611,13 @@ impl IVibrator for VibratorService {
                 0.0
             } else {
                 match oplus_id {
-                    105 => (0.15 + 0.75 * raw_amp).clamp(0.15, 0.90),
+                    // 105 = brightness/volume slider step tick (keep steady subtle feel across slider range)
+                    105 => 0.68 + 0.14 * raw_amp,
                     4 | 315 => (raw_amp * 0.75).clamp(0.08, 0.80),
                     2 => (raw_amp * 0.88).clamp(0.08, 0.90),
                     111 => (raw_amp * 1.15).clamp(0.10, 1.0),
-                    107 => (raw_amp * 1.40).clamp(0.15, 1.0),
+                    // 107 = slider edge bump (keep crisp tactile stop at both ends)
+                    107 => (raw_amp * 2.2).clamp(0.85, 1.0),
                     _ => raw_amp.clamp(0.08, 1.0),
                 }
             };
