@@ -195,16 +195,17 @@ impl Motor {
     }
 
     fn stop_rtp_if_active(&mut self) {
-        if self.rtp_ff_id >= 0 && self.hw_mode == HwMode::Rtp {
-            if self
-                .rtp_done_at
-                .map(|t| Instant::now() < t)
-                .unwrap_or(false)
-            {
-                let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
-            }
+        if self.rtp_ff_id >= 0 {
+            let _ = self.write_ev_ff(self.rtp_ff_id as u16, 0);
+            // In qcom-hv-haptics.ko, only haptics_erase (EVIOCRMFF) calls
+            // haptics_stop_fifo_play() and clears fifo_empty_irq_en = 0.
+            // Without EVIOCRMFF, subsequent custom FIFO EVIOCSFF fails with -EBUSY ("FIFO is busy").
+            self.remove_ff_slot(self.rtp_ff_id);
+            self.rtp_ff_id = -1;
             self.rtp_done_at = None;
-            self.hw_mode = HwMode::Idle;
+            if self.hw_mode == HwMode::Rtp {
+                self.hw_mode = HwMode::Idle;
+            }
         }
     }
 
