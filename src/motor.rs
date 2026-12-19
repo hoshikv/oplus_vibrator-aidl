@@ -60,15 +60,22 @@ pub struct Motor {
     f0_hz: f32,
     f0_raw: i32,
     lra_resistance: i32,
+    /// aw8624 (miatoll): FF_GAIN is a no-op, gain lives in sysfs, no custom_wave PCM FIFO.
+    aw8624: bool,
 }
 
 impl Motor {
     pub fn open() -> io::Result<Motor> {
         let sysfs_dir = find_awinic_sysfs()?;
         let evdev_fd = find_awinic_evdev()?;
+        let aw8624 = fs::read_to_string(sysfs_dir.join("name"))
+            .map(|n| n.trim() == AW8624_NAME)
+            .unwrap_or(false);
 
         let (wave_fd, custom_wave_id, period_size) = open_custom_wave(&sysfs_dir);
-        let f0_raw = read_sysfs_i32(&sysfs_dir, "f0_value").unwrap_or(1700);
+        let f0_raw = read_sysfs_i32(&sysfs_dir, "f0_value")
+            .or_else(|| read_sysfs_i32(&sysfs_dir, "f0"))
+            .unwrap_or(1700);
         let f0_hz = if f0_raw > 500 {
             f0_raw as f32 / 10.0
         } else {
@@ -96,6 +103,7 @@ impl Motor {
             f0_hz,
             f0_raw,
             lra_resistance,
+            aw8624,
         };
         let _ = m.set_hw_gain(1.0);
         crate::alogi!(
@@ -127,7 +135,9 @@ impl Motor {
 
     pub fn calibrate(&mut self) {
         let _ = fs::write(self.sysfs_dir.join("cali"), "1");
-        if let Some(v) = read_sysfs_i32(&self.sysfs_dir, "f0_value") {
+        if let Some(v) = read_sysfs_i32(&self.sysfs_dir, "f0_value")
+            .or_else(|| read_sysfs_i32(&self.sysfs_dir, "f0"))
+        {
             if v > 500 {
                 self.f0_raw = v;
                 self.f0_hz = v as f32 / 10.0;
@@ -143,11 +153,21 @@ impl Motor {
     /// (which blocks ~10.1ms reading thermal_zone_get_temp).
     pub fn set_hw_gain(&mut self, amp: f32) -> io::Result<()> {
         let a = amp.clamp(0.0, 1.0);
-        let gain = (0x1333u32 + (a * 0x6cccu32 as f32) as u32).min(0x7fff) as i32;
+        let gain = if self.aw8624 {
+            // aw8624 gain register: 0x00..=0x80, used by RAM-loop (FF_CONSTANT) playback
+            // floor at 0x28 like the RAM taps: lower gains barely move this LRA
+            (0x28 + (a * 0x58 as f32).round() as i32).min(AW8624_GAIN_MAX)
+        } else {
+            (0x1333u32 + (a * 0x6cccu32 as f32) as u32).min(0x7fff) as i32
+        };
         if self.last_hw_gain == Some(gain) {
             return Ok(());
         }
-        let res = self.write_ev_ff(FF_GAIN, gain);
+        let res = if self.aw8624 {
+            fs::write(self.sysfs_dir.join("gain"), format!("{:#x}", gain))
+        } else {
+            self.write_ev_ff(FF_GAIN, gain)
+        };
         if res.is_ok() {
             self.last_hw_gain = Some(gain);
         }
@@ -270,14 +290,22 @@ impl Motor {
 
         // aw86927_haptic_effect_strength maps magnitude 0x0000..0x7FFF -> level 0x1E..0x80
         // directly inside `aw86927_haptic_play_effect_seq` (no FF_GAIN write needed).
-        let mag = (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as u16;
+        let mag = if self.aw8624 {
+            aw8624_tap_magnitude(a)
+        } else {
+            (0x3fffu32 + (a * 0x4000u32 as f32) as u32).min(0x7fff) as u16
+        };
 
         if self.ram_ff_id >= 0 && self.hw_mode == HwMode::Ram(ram_effect_id, mag) {
             return self.write_ev_ff(self.ram_ff_id as u16, 1);
         }
 
         let mut custom_data = [0i16; 3];
-        custom_data[0] = ram_effect_id;
+        custom_data[0] = if self.aw8624 {
+            aw8624_ram_id(ram_effect_id)
+        } else {
+            ram_effect_id
+        };
 
         let mut effect = [0u8; 48];
         effect[0..2].copy_from_slice(&FF_PERIODIC.to_le_bytes());
@@ -310,6 +338,10 @@ impl Motor {
         }
         if self.wave_fd < 0 || self.custom_wave_id < 0 {
             let dur = ((pcm.len() * 1000) / SAMPLE_RATE as usize).clamp(15, 5000) as u16;
+            // no PCM FIFO: short effects play the closest preloaded RAM tap, long ones buzz
+            if self.aw8624 && dur <= AW8624_TAP_MAX_MS {
+                return self.play_ram(aw8624_tap_for_duration(dur), a);
+            }
             return self.play_constant(dur, a);
         }
 
@@ -445,6 +477,45 @@ fn read_sysfs_i32(dir: &PathBuf, node: &str) -> Option<i32> {
         .and_then(|s| s.parse::<i32>().ok())
 }
 
+const AW8624_NAME: &str = "aw8624_haptic";
+const AW8624_GAIN_MAX: i32 = 0x80;
+/// Longest PCM effect that maps to a single RAM tap instead of a RAM-loop buzz.
+const AW8624_TAP_MAX_MS: u16 = 50;
+/// Marker ids for the PCM fallback, outside the aw86927 SRAM id range (0..=5/6).
+const AW8624_TAP_BASE: i16 = 100;
+
+/// Excalibur DT RAM slots (`vib_effect_id_boundary = 10`), play time in ms:
+/// 0:40 1:40 2:40 3:30 4:30 5:40(x3) 6:25 7:25 8:35 9:15.
+fn aw8624_tap_for_duration(dur_ms: u16) -> i16 {
+    AW8624_TAP_BASE
+        + match dur_ms {
+            0..=18 => 9,
+            19..=27 => 6,
+            28..=32 => 3,
+            33..=37 => 8,
+            _ => 0,
+        }
+}
+
+/// RAM tap strength as an FF magnitude: level 0x28..=0x80 times 0xff. It never hits the
+/// legacy 0x3fff/0x5fff/0x7fff strengths, so a kernel with linear aw8624 levels follows the
+/// slider and an older kernel (gain_flag) still plays full strength.
+fn aw8624_tap_magnitude(amp: f32) -> u16 {
+    let level = 0x28 + (amp.clamp(0.0, 1.0) * 0x58 as f32).round() as u16;
+    level * 0xff
+}
+
+/// Maps the aw86927 SRAM ids the service uses (4 = soft tick, 6 = crisp tap) and the
+/// duration-picked fallback ids onto aw8624 RAM slots.
+fn aw8624_ram_id(id: i16) -> i16 {
+    match id {
+        AW8624_TAP_BASE.. => id - AW8624_TAP_BASE,
+        4 => 6,
+        6 => 9,
+        _ => id.clamp(0, 9),
+    }
+}
+
 fn find_awinic_sysfs() -> io::Result<PathBuf> {
     let direct = PathBuf::from("/sys/bus/i2c/drivers/awinic_haptic/2-005a");
     if direct.exists() {
@@ -454,7 +525,7 @@ fn find_awinic_sysfs() -> io::Result<PathBuf> {
         let Ok(e) = entry else { continue };
         let p = e.path();
         if let Ok(s) = fs::read_to_string(p.join("name")) {
-            if s.trim() == "awinic_haptic" {
+            if s.trim() == "awinic_haptic" || s.trim() == AW8624_NAME {
                 return Ok(p);
             }
         }
@@ -551,4 +622,33 @@ fn open_custom_wave(sysfs_dir: &PathBuf) -> (c_int, i16, usize) {
         return (-1, -1, 512);
     }
     (fd, wave_id, period_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aw8624_taps_land_in_dt_slots() {
+        for d in 0..=AW8624_TAP_MAX_MS {
+            let id = aw8624_ram_id(aw8624_tap_for_duration(d));
+            assert!((0..10).contains(&id), "dur {} -> {}", d, id);
+        }
+        assert_eq!(aw8624_ram_id(aw8624_tap_for_duration(12)), 9);
+        assert_eq!(aw8624_ram_id(aw8624_tap_for_duration(40)), 0);
+        assert_eq!(aw8624_ram_id(4), 6);
+        assert_eq!(aw8624_ram_id(6), 9);
+    }
+
+    #[test]
+    fn aw8624_tap_magnitude_skips_legacy_strengths() {
+        for i in 0..=1000 {
+            let m = aw8624_tap_magnitude(i as f32 / 1000.0);
+            assert!(![0, 0x3fff, 0x5fff, 0x7fff].contains(&m), "{:#x}", m);
+            // kernel: level = (m * 0x80 + 0x3fff) / 0x7fff
+            let level = (m as u32 * 0x80 + 0x3fff) / 0x7fff;
+            assert!((0x28..=0x80).contains(&level));
+        }
+        assert_eq!((aw8624_tap_magnitude(1.0) as u32 * 0x80 + 0x3fff) / 0x7fff, 0x80);
+    }
 }
