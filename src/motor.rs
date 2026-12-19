@@ -22,7 +22,7 @@ const O_RDWR: c_int = 2;
 const EINTR: i32 = 4;
 
 extern "C" {
-    fn open(path: *const c_char, oflag: c_int) -> c_int;
+    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
