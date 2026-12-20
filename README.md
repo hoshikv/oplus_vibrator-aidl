@@ -226,7 +226,7 @@ does not replace the framework's normal `IVibrator/default` service.
 
 ## License
 
-The project is licensed under the Apache License 2.0. See `LICENSE`.
+The project is licensed under the MIT License. See `LICENSE`.
 
 The Android vibrator AIDL definitions retain their original AOSP Apache-2.0
 copyright headers.
